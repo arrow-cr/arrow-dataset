@@ -22,12 +22,154 @@ module Arrow
       end
     end
 
+    # Result of `ParquetScanHelpers.prepare_file_scan`, encapsulating either an
+    # empty/pruned file, a zero-I/O synthesized batch (partition/null columns only),
+    # or an open file handle + surviving row groups ready to decode.
+    struct PreparedFileScan
+      enum Status : UInt8
+        Empty
+        SynthesizeOnly
+        Ready
+      end
+
+      getter status : Status
+      getter io : IO?
+      getter? owned_io : Bool
+      getter file_schema : Arrow::Schema?
+      getter out_map : Array(Int32)?
+      getter rgs : Array({Arrow::Parquet::RowGroupMeta, Int64})?
+      getter file_deletes : Array(Int64)?
+      getter synthesized_rows : Int64
+
+      def initialize(
+        @status : Status,
+        @io : IO? = nil,
+        @owned_io : Bool = false,
+        @file_schema : Arrow::Schema? = nil,
+        @out_map : Array(Int32)? = nil,
+        @rgs : Array({Arrow::Parquet::RowGroupMeta, Int64})? = nil,
+        @file_deletes : Array(Int64)? = nil,
+        @synthesized_rows : Int64 = 0_i64,
+      )
+      end
+
+      def close_io : Nil
+        if io = @io
+          io.close if @owned_io
+        end
+      end
+    end
+
     # Shared Parquet metadata loading, schema-evolution mapping, row-group &
     # Bloom-filter pruning, partition-column synthesis, and null-fill decoding
     # helpers used by `DirectParquetStream`, `ParallelParquetStream`, and
     # lakehouse table readers (`arrow-delta`, `arrow-iceberg`, `arrow-ducklake`).
     module ParquetScanHelpers
       extend self
+
+      # Opens a `ParquetFileTask`, resolves positional deletes, applies the
+      # zero-I/O metadata-cache fast path when no projected columns reside in the
+      # file, maps output columns to physical file columns, rewrites predicates,
+      # and evaluates row-group statistics / Bloom filters.
+      #
+      # Ownership: when `status.ready?`, caller MUST close `io` via `prep.close_io`
+      # when finished. For `.empty?` and `.synthesize_only?`, any opened IO is
+      # already closed.
+      def prepare_file_scan(
+        store : ::ObjectStore,
+        out_schema : Arrow::Schema,
+        task : ParquetFileTask,
+        predicates : Array(Arrow::Predicate),
+        pool : Arrow::MemoryPool,
+        scratch : ScanScratch,
+        narrow_projection : Bool,
+        meta_cache : ParquetMetaCache? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        case_insensitive : Bool = false,
+      ) : PreparedFileScan
+        file_deletes = resolve_task_deletes(store, task, pool, meta_cache)
+
+        # Zero-I/O fast path when metadata is cached, no projected column lives in
+        # the Parquet file, and no row-group predicates need evaluation.
+        if predicates.empty? && (cache = meta_cache) && (cached = cache.get(task.path, task.size))
+          _, any_present = build_out_to_file_map(
+            out_schema,
+            cached.schema,
+            column_mapping: task.column_mapping,
+            case_insensitive: case_insensitive,
+          )
+          unless any_present
+            return PreparedFileScan.new(
+              status: PreparedFileScan::Status::SynthesizeOnly,
+              file_deletes: file_deletes,
+              synthesized_rows: task.row_count || cached.metadata.num_rows,
+            )
+          end
+        end
+
+        raw, loaded = FastParquetIO.try_read_whole_file(store, task.path, task.size, scratch, narrow_projection)
+        owned_io = !loaded
+        io : IO = if loaded
+          metrics.try(&.record_bytes_read(raw.size))
+          IO::Memory.new(raw, writable: false)
+        else
+          store.open_read_io(task.path)
+        end
+
+        begin
+          meta, file_schema = load_metadata_from_io(io, task.path, task.size, meta_cache)
+          out_map, any_present = build_out_to_file_map(
+            out_schema,
+            file_schema,
+            column_mapping: task.column_mapping,
+            case_insensitive: case_insensitive,
+          )
+          file_preds = rewrite_predicates(
+            predicates,
+            file_schema,
+            column_mapping: task.column_mapping,
+            case_insensitive: case_insensitive,
+          )
+
+          if !any_present && file_preds.empty?
+            io.close if owned_io
+            return PreparedFileScan.new(
+              status: PreparedFileScan::Status::SynthesizeOnly,
+              file_deletes: file_deletes,
+              synthesized_rows: task.row_count || meta.num_rows,
+            )
+          end
+
+          rgs = active_row_groups_for(
+            io,
+            meta,
+            file_schema,
+            file_preds,
+            metrics: metrics,
+            bloom_cache: bloom_cache,
+            cache_key: task.path,
+          )
+          if rgs.empty?
+            io.close if owned_io
+            return PreparedFileScan.new(status: PreparedFileScan::Status::Empty)
+          end
+
+          metrics.try(&.record_files_read(1))
+          PreparedFileScan.new(
+            status: PreparedFileScan::Status::Ready,
+            io: io,
+            owned_io: owned_io,
+            file_schema: file_schema,
+            out_map: out_map,
+            rgs: rgs,
+            file_deletes: file_deletes,
+          )
+        rescue ex
+          io.close if owned_io
+          raise ex
+        end
+      end
 
       def load_metadata_from_io(
         io : IO,
@@ -707,74 +849,36 @@ module Arrow
       end
 
       private def open_next_file(task : ParquetFileTask, limit : Int64?) : Arrow::RecordBatch?
-        sc = @scratch.not_nil!
-        file_deletes = ParquetScanHelpers.resolve_task_deletes(@store, task, @pool, @meta_cache)
-
-        # Zero-I/O fast path when metadata is cached, no projected column lives in
-        # the Parquet file, and no row-group predicates need evaluation.
-        if @predicates.empty? && (cache = @meta_cache) && (cached = cache.get(task.path, task.size))
-          _, any_present = ParquetScanHelpers.build_out_to_file_map(
-            @schema,
-            cached.schema,
-            column_mapping: task.column_mapping,
-            case_insensitive: @case_insensitive,
-          )
-          unless any_present
-            return emit_synthesized_batch(task.row_count || cached.metadata.num_rows, file_deletes, task.partition_values, limit)
-          end
-        end
-
-        raw, loaded = FastParquetIO.try_read_whole_file(@store, task.path, task.size, sc, @narrow_projection)
-        io : IO = if loaded
-          @metrics.try(&.record_bytes_read(raw.size))
-          IO::Memory.new(raw, writable: false)
-        else
-          @cur_owned_io = true
-          @store.open_read_io(task.path)
-        end
-        @cur_io = io
-
-        meta, file_schema = ParquetScanHelpers.load_metadata_from_io(io, task.path, task.size, @meta_cache)
-        out_map, any_present = ParquetScanHelpers.build_out_to_file_map(
-          @schema,
-          file_schema,
-          column_mapping: task.column_mapping,
-          case_insensitive: @case_insensitive,
-        )
-        file_preds = ParquetScanHelpers.rewrite_predicates(
-          @predicates,
-          file_schema,
-          column_mapping: task.column_mapping,
-          case_insensitive: @case_insensitive,
-        )
-
-        if !any_present && file_preds.empty?
-          close_current_file
-          return emit_synthesized_batch(task.row_count || meta.num_rows, file_deletes, task.partition_values, limit)
-        end
-
-        rgs = ParquetScanHelpers.active_row_groups_for(
-          io,
-          meta,
-          file_schema,
-          file_preds,
-          metrics: @metrics,
+        prep = ParquetScanHelpers.prepare_file_scan(
+          store: @store,
+          out_schema: @schema,
+          task: task,
+          predicates: @predicates,
+          pool: @pool,
+          scratch: @scratch.not_nil!,
+          narrow_projection: @narrow_projection,
+          meta_cache: @meta_cache,
           bloom_cache: @bloom_cache,
-          cache_key: task.path,
+          metrics: @metrics,
+          case_insensitive: @case_insensitive,
         )
-        if rgs.empty?
-          close_current_file
-          return nil
-        end
 
-        @metrics.try(&.record_files_read(1))
-        @cur_file_schema = file_schema
-        @cur_out_map = out_map
-        @cur_rgs = rgs
-        @cur_rg_idx = 0
-        @cur_file_deletes = file_deletes
-        @cur_partition_values = task.partition_values
-        nil
+        case prep.status
+        when .empty?
+          nil
+        when .synthesize_only?
+          emit_synthesized_batch(prep.synthesized_rows, prep.file_deletes, task.partition_values, limit)
+        when .ready?
+          @cur_io = prep.io
+          @cur_owned_io = prep.owned_io?
+          @cur_file_schema = prep.file_schema
+          @cur_out_map = prep.out_map
+          @cur_rgs = prep.rgs
+          @cur_rg_idx = 0
+          @cur_file_deletes = prep.file_deletes
+          @cur_partition_values = task.partition_values
+          nil
+        end
       rescue ex
         close_current_file
         raise ex
@@ -948,101 +1052,72 @@ module Arrow
           local_cancel : Arrow::CancellationToken,
           external_cancel : Arrow::CancellationToken?,
         ) : Nil
-          file_deletes = ParquetScanHelpers.resolve_task_deletes(store, task, pool, meta_cache)
+          prep = ParquetScanHelpers.prepare_file_scan(
+            store: store,
+            out_schema: out_schema,
+            task: task,
+            predicates: predicates,
+            pool: pool,
+            scratch: sc,
+            narrow_projection: narrow_projection,
+            meta_cache: meta_cache,
+            bloom_cache: bloom_cache,
+            metrics: metrics,
+            case_insensitive: case_insensitive,
+          )
 
-          if predicates.empty? && (cache = meta_cache) && (cached = cache.get(task.path, task.size))
-            _, any_present = ParquetScanHelpers.build_out_to_file_map(
-              out_schema,
-              cached.schema,
-              column_mapping: task.column_mapping,
-              case_insensitive: case_insensitive,
-            )
-            unless any_present
-              rows = PositionalDeletes.surviving_row_count(task.row_count || cached.metadata.num_rows, file_deletes)
-              if rows > 0_i64
-                batch = ParquetScanHelpers.build_null_batch(out_schema, rows.to_i32, pool, partition_values: task.partition_values)
-                metrics.try(&.record_rows_read(batch.row_count))
-                send_batch(ch, local_cancel, external_cancel, batch)
-              end
-              return
+          case prep.status
+          when .empty?
+            return
+          when .synthesize_only?
+            rows = PositionalDeletes.surviving_row_count(prep.synthesized_rows, prep.file_deletes)
+            if rows > 0_i64
+              batch = ParquetScanHelpers.build_null_batch(out_schema, rows.to_i32, pool, partition_values: task.partition_values)
+              metrics.try(&.record_rows_read(batch.row_count))
+              send_batch(ch, local_cancel, external_cancel, batch)
             end
-          end
+            return
+          when .ready?
+            io = prep.io.not_nil!
+            file_schema = prep.file_schema.not_nil!
+            out_map = prep.out_map.not_nil!
+            rgs = prep.rgs.not_nil!
+            file_deletes = prep.file_deletes
+            begin
+              rgs.each do |(rg, rg_start_row)|
+                break if cancelled?(local_cancel, external_cancel)
 
-          raw, loaded = FastParquetIO.try_read_whole_file(store, task.path, task.size, sc, narrow_projection)
-          if loaded
-            metrics.try(&.record_bytes_read(raw.size))
-          end
-          io : IO = loaded ? IO::Memory.new(raw, writable: false) : store.open_read_io(task.path)
-          begin
-            meta, file_schema = ParquetScanHelpers.load_metadata_from_io(io, task.path, task.size, meta_cache)
-            out_map, any_present = ParquetScanHelpers.build_out_to_file_map(
-              out_schema,
-              file_schema,
-              column_mapping: task.column_mapping,
-              case_insensitive: case_insensitive,
-            )
-            file_preds = ParquetScanHelpers.rewrite_predicates(
-              predicates,
-              file_schema,
-              column_mapping: task.column_mapping,
-              case_insensitive: case_insensitive,
-            )
+                if del_range = PositionalDeletes.deleted_range_for_row_group(file_deletes, rg_start_row, rg.num_rows)
+                  next if (del_range[1] - del_range[0]).to_i64 >= rg.num_rows
+                end
 
-            if !any_present && file_preds.empty?
-              rows = PositionalDeletes.surviving_row_count(task.row_count || meta.num_rows, file_deletes)
-              if rows > 0_i64
-                batch = ParquetScanHelpers.build_null_batch(out_schema, rows.to_i32, pool, partition_values: task.partition_values)
-                metrics.try(&.record_rows_read(batch.row_count))
-                send_batch(ch, local_cancel, external_cancel, batch)
+                batch = ParquetScanHelpers.decode_row_group(
+                  io,
+                  rg,
+                  file_schema,
+                  out_schema,
+                  out_map,
+                  pool,
+                  sc.reader,
+                  partition_values: task.partition_values,
+                )
+                metrics.try(&.record_row_groups_read(1))
+
+                filtered = PositionalDeletes.apply(
+                  batch,
+                  rg_start_row,
+                  file_deletes,
+                  pool,
+                  mode: delete_mode,
+                )
+                next unless filtered
+
+                metrics.try(&.record_rows_read(filtered.row_count))
+                break unless send_batch(ch, local_cancel, external_cancel, filtered)
               end
-              return
+            ensure
+              prep.close_io
             end
-
-            rgs = ParquetScanHelpers.active_row_groups_for(
-              io,
-              meta,
-              file_schema,
-              file_preds,
-              metrics: metrics,
-              bloom_cache: bloom_cache,
-              cache_key: task.path,
-            )
-            return if rgs.empty?
-
-            metrics.try(&.record_files_read(1))
-            rgs.each do |(rg, rg_start_row)|
-              break if cancelled?(local_cancel, external_cancel)
-
-              if del_range = PositionalDeletes.deleted_range_for_row_group(file_deletes, rg_start_row, rg.num_rows)
-                next if (del_range[1] - del_range[0]).to_i64 >= rg.num_rows
-              end
-
-              batch = ParquetScanHelpers.decode_row_group(
-                io,
-                rg,
-                file_schema,
-                out_schema,
-                out_map,
-                pool,
-                sc.reader,
-                partition_values: task.partition_values,
-              )
-              metrics.try(&.record_row_groups_read(1))
-
-              filtered = PositionalDeletes.apply(
-                batch,
-                rg_start_row,
-                file_deletes,
-                pool,
-                mode: delete_mode,
-              )
-              next unless filtered
-
-              metrics.try(&.record_rows_read(filtered.row_count))
-              break unless send_batch(ch, local_cancel, external_cancel, filtered)
-            end
-          ensure
-            io.close unless loaded
           end
         end
 
@@ -1231,9 +1306,12 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        metrics : Arrow::Stats::ReadMetrics? = @metrics,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = @bloom_cache,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : Arrow::BatchStream
+        eff_metrics = metrics || @metrics
+        eff_bloom = bloom_cache || @bloom_cache
+
         if @files.empty? || ((lim = @limit) && lim <= 0_i64)
           return Arrow::EmptyBatchStream.new(@schema)
         end
@@ -1251,8 +1329,8 @@ module Arrow
                 limit: @limit,
                 pool: pool,
                 meta_cache: @meta_cache,
-                bloom_cache: bloom_cache,
-                metrics: metrics,
+                bloom_cache: eff_bloom,
+                metrics: eff_metrics,
                 cancellation: cancellation,
                 delete_mode: @delete_mode,
                 preserve_order: @preserve_order,
@@ -1273,8 +1351,8 @@ module Arrow
           limit: @limit,
           pool: pool,
           meta_cache: @meta_cache,
-          bloom_cache: bloom_cache,
-          metrics: metrics,
+          bloom_cache: eff_bloom,
+          metrics: eff_metrics,
           cancellation: cancellation,
           delete_mode: @delete_mode,
           case_insensitive: @case_insensitive,
@@ -1468,6 +1546,8 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : Arrow::BatchStream
         if @paths.empty? || ((lim = @limit) && lim <= 0_i64)
           return Arrow::EmptyBatchStream.new(@schema)
@@ -1483,7 +1563,7 @@ module Arrow
           limit: @limit,
           pool: pool,
           cancellation: cancellation,
-          metrics: @metrics,
+          metrics: metrics || @metrics,
         )
       end
 
@@ -1547,18 +1627,24 @@ module Arrow
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : FileScanPlan
-        @metrics.try(&.record_files_total(@paths.size))
+        resolved_proj = resolve_projection(projection, columns)
+        norm_preds = Arrow::Predicate.normalize_for_schema(predicates, @schema)
+        eff_metrics = metrics || @metrics
+        eff_metrics.try(&.record_files_total(@paths.size))
         FileScanPlan.new(
           store: @store,
           format: @format,
           full_schema: @schema,
           paths: @paths,
           pruned_files: 0,
-          projection: projection,
-          predicates: predicates,
+          projection: resolved_proj,
+          predicates: norm_preds,
           limit: limit,
-          metrics: @metrics,
+          metrics: eff_metrics,
         )
       end
 
@@ -1667,23 +1753,30 @@ module Arrow
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : ParquetScanPlan
-        @metrics.try(&.record_files_total(@files.size))
+        resolved_proj = resolve_projection(projection, columns)
+        norm_preds = Arrow::Predicate.normalize_for_schema(predicates, @schema)
+        eff_metrics = metrics || @metrics
+        eff_bloom = bloom_cache || @bloom_cache
+        eff_metrics.try(&.record_files_total(@files.size))
 
         kept = @files
         pruned = 0
-        unless predicates.empty?
+        unless norm_preds.empty?
           empty_stats = Hash(String, Arrow::Stats::ColumnStats).new
           kept = Array(ParquetFileTask).new(@files.size)
           @files.each do |task|
             if (pv = task.partition_values) && !pv.empty? &&
-               Arrow::Stats::Pruner.can_prune_all?(predicates, task.row_count || 1_i64, empty_stats, pv, @schema)
+               Arrow::Stats::Pruner.can_prune_all?(norm_preds, task.row_count || 1_i64, empty_stats, pv, @schema)
               pruned += 1
             else
               kept << task
             end
           end
-          @metrics.try(&.record_files_pruned(pruned)) if pruned > 0
+          eff_metrics.try(&.record_files_pruned(pruned)) if pruned > 0
         end
 
         ParquetScanPlan.new(
@@ -1691,12 +1784,12 @@ module Arrow
           full_schema: @schema,
           files: kept,
           pruned_files: pruned,
-          projection: projection,
-          predicates: predicates,
+          projection: resolved_proj,
+          predicates: norm_preds,
           limit: limit,
           meta_cache: @meta_cache,
-          bloom_cache: @bloom_cache,
-          metrics: @metrics,
+          bloom_cache: eff_bloom,
+          metrics: eff_metrics,
           delete_mode: @delete_mode,
           preserve_order: @preserve_order,
           case_insensitive: @case_insensitive,

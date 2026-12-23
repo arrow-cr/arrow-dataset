@@ -28,14 +28,19 @@ private class InMemoryWritableTable
     projection : Array(Int32)? = nil,
     predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
     limit : Int64? = nil,
+    columns : Array(String)? = nil,
+    metrics : Arrow::Stats::ReadMetrics? = nil,
+    bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
   ) : Arrow::Dataset::ScanPlan
     Arrow::Dataset::ParquetScanPlan.new(
       store: @store,
       full_schema: @schema,
       files: @files.dup,
-      projection: projection,
+      projection: resolve_projection(projection, columns),
       predicates: predicates,
       limit: limit,
+      metrics: metrics,
+      bloom_cache: bloom_cache,
     )
   end
 end

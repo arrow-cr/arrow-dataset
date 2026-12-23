@@ -1,0 +1,49 @@
+module Arrow
+  module Dataset
+    # Marker module mixed into optimistic-concurrency conflict exceptions across
+    # lakehouse table formats (`arrow-delta`, `arrow-iceberg`, `arrow-ducklake`)
+    # so callers can uniformly `rescue Arrow::Dataset::ConflictError`.
+    module ConflictError
+    end
+
+    # Marker module mixed into missing-table / missing-object / missing-snapshot
+    # exceptions across lakehouse table formats.
+    module NotFoundError
+    end
+
+    # Marker module mixed into duplicate-table / duplicate-namespace / duplicate-commit
+    # exceptions across lakehouse table formats.
+    module AlreadyExistsError
+    end
+
+    # Shared Optimistic Concurrency Control (OCC) retry loop for lakehouse commits.
+    module OCC
+      # Executes the block up to `max_retries + 1` times, yielding the 0-based
+      # `attempt` index. Rescues any exception including `Arrow::Dataset::ConflictError`
+      # and retries with linear jittered backoff (`base_delay * (attempt + 1)` plus
+      # up to 25% jitter) until `attempt >= max_retries`, at which point the
+      # conflict exception is re-raised.
+      def self.retry(
+        max_retries : Int32 = 5,
+        base_delay : Time::Span = 1.millisecond,
+        & : Int32 -> T
+      ) : T forall T
+        retries = max_retries < 0 ? 0 : max_retries
+        attempt = 0
+        loop do
+          begin
+            return yield attempt
+          rescue ex : ConflictError
+            raise ex if attempt >= retries
+            if base_delay > Time::Span.zero
+              backoff = base_delay * (attempt + 1)
+              jitter_ns = (base_delay.total_nanoseconds * Random.rand(0.0..0.25)).to_i64
+              sleep(backoff + jitter_ns.nanoseconds)
+            end
+            attempt += 1
+          end
+        end
+      end
+    end
+  end
+end

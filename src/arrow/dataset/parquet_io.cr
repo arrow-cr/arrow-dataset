@@ -138,43 +138,176 @@ module Arrow
 
         {% if flag?(:unix) %}
           if store.is_a?(::ObjectStore::LocalObjectStore) && !store.io_pool_active?
-            fs_path = store.resolve(full_path)
-            fd = LibC.open(fs_path, LibC::O_RDONLY)
-            if fd < 0
-              if Errno.value == Errno::ENOENT
-                raise ::ObjectStore::NotFoundError.new("Object not found in LocalObjectStore: #{full_path.inspect}")
-              end
-              raise ::File::Error.from_errno("Error opening file", file: fs_path)
-            end
-            begin
-              if LibC.fstat(fd, out st) != 0
-                raise ::File::Error.from_errno("Error stating file", file: fs_path)
-              end
-              size = st.st_size.to_i64
-              return {Bytes.empty, false} if size > MAX_WHOLE_FILE_BYTES
-              return {Bytes.empty, true} if size <= 0_i64
-
-              sz = size.to_i32
-              dst = scratch.ensure_read_buf(sz)
-              ptr = dst.to_unsafe
-              total = 0
-              while total < sz
-                n = LibC.read(fd, (ptr + total).as(Void*), (sz - total).to_u64)
-                if n < 0
-                  next if Errno.value == Errno::EINTR
-                  raise ::File::Error.from_errno("Error reading file", file: fs_path)
-                end
-                break if n == 0
-                total += n.to_i32
-              end
-              return {dst[0, total], true}
-            ensure
-              LibC.close(fd)
+            return read_local_fd_into(store, full_path, MAX_WHOLE_FILE_BYTES) do |sz|
+              scratch.ensure_read_buf(sz)
             end
           end
         {% end %}
 
         {Bytes.empty, false}
+      end
+
+      # Fast small-file reader for lakehouse metadata/log files (Delta commit JSON,
+      # Iceberg manifests, DuckLake metadata) that reuses a caller-owned `Bytes`
+      # buffer on `LocalObjectStore`, returns zero-copy slices on `MemoryObjectStore`,
+      # and falls back to `store.get` for remote object stores.
+      # Returns `{file_slice, possibly_grown_buf}`.
+      def read_small_file_into(
+        store : ::ObjectStore,
+        full_path : String,
+        buf : Bytes,
+      ) : {Bytes, Bytes}
+        if store.is_a?(::ObjectStore::MemoryObjectStore)
+          return {store.get(full_path), buf}
+        end
+
+        {% if flag?(:unix) %}
+          if store.is_a?(::ObjectStore::LocalObjectStore) && !store.io_pool_active?
+            grown_buf = buf
+            slice, _ = read_local_fd_into(store, full_path, nil) do |sz|
+              if grown_buf.size < sz
+                grown_buf = Bytes.new(Math.max(sz, Math.max(8192, grown_buf.size * 2)))
+              end
+              grown_buf[0, sz]
+            end
+            return {slice, grown_buf}
+          end
+        {% end %}
+
+        {store.get(full_path), buf}
+      end
+
+      {% if flag?(:unix) %}
+        private def read_local_fd_into(
+          store : ::ObjectStore::LocalObjectStore,
+          full_path : String,
+          max_bytes : Int64?,
+          & : Int32 -> Bytes
+        ) : {Bytes, Bool}
+          fs_path = store.resolve(full_path)
+          fd = LibC.open(fs_path, LibC::O_RDONLY)
+          if fd < 0
+            if Errno.value == Errno::ENOENT
+              raise ::ObjectStore::NotFoundError.new("Object not found in LocalObjectStore: #{full_path.inspect}")
+            end
+            raise ::File::Error.from_errno("Error opening file", file: fs_path)
+          end
+          begin
+            if LibC.fstat(fd, out st) != 0
+              raise ::File::Error.from_errno("Error stating file", file: fs_path)
+            end
+            size = st.st_size.to_i64
+            if max_bytes && size > max_bytes
+              return {Bytes.empty, false}
+            end
+            return {Bytes.empty, true} if size <= 0_i64
+
+            sz = size.to_i32
+            dst = yield sz
+            ptr = dst.to_unsafe
+            total = 0
+            while total < sz
+              n = LibC.read(fd, (ptr + total).as(Void*), (sz - total).to_u64)
+              if n < 0
+                next if Errno.value == Errno::EINTR
+                raise ::File::Error.from_errno("Error reading file", file: fs_path)
+              end
+              break if n == 0
+              total += n.to_i32
+            end
+            {dst[0, total], true}
+          ensure
+            LibC.close(fd)
+          end
+        end
+      {% end %}
+    end
+
+    # Write-side Parquet helpers shared across lakehouse table formats.
+    module ParquetIO
+      extend self
+
+      # Serializes `batches` matching `schema` to Parquet in a pre-sized
+      # `IO::Memory` buffer and writes the resulting bytes to `store` at
+      # `full_path`. Returns the written byte size.
+      def write_batches(
+        store : ::ObjectStore,
+        full_path : String,
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+      ) : Int64
+        est_rows = batches.sum(&.row_count.to_i64)
+        init_cap = Math.min(4_194_304_i64, Math.max(65_536_i64, est_rows * Math.max(1, schema.size).to_i64 * 4_i64)).to_i32
+        parquet_io = IO::Memory.new(init_cap)
+        Arrow::Parquet::Writer.write_batches(batches, schema, parquet_io, pool, options)
+        parquet_bytes = parquet_io.to_slice
+        store.put(full_path, parquet_bytes)
+        parquet_bytes.size.to_i64
+      end
+
+      # Collects `Arrow::Stats::TableStats` for `batches` aligned to `schema`
+      # and writes the Parquet file via `write_batches`. Returns
+      # `{written_bytes, stats}`.
+      def write_batches_with_stats(
+        store : ::ObjectStore,
+        full_path : String,
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+      ) : {Int64, Arrow::Stats::TableStats}
+        stats = Arrow::Stats::Collector.collect(schema, batches)
+        written = write_batches(store, full_path, schema, batches, pool: pool, options: options)
+        {written, stats}
+      end
+    end
+
+    # Object-store path normalization and Hive partition prefix utilities.
+    module StorePaths
+      extend self
+
+      HIVE_DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
+
+      # Resolves `rel` against `base`, stripping extraneous leading/trailing `/`
+      # without duplicating `base` if `rel` is already prefixed by `base`.
+      def resolve(base : String, rel : String) : String
+        clean_base = base.strip('/')
+        clean_rel = rel.lstrip('/')
+        return clean_rel if clean_base.empty?
+        return clean_base if clean_rel.empty? || clean_rel == clean_base
+        prefix = "#{clean_base}/"
+        clean_rel.starts_with?(prefix) ? clean_rel : "#{prefix}#{clean_rel}"
+      end
+
+      # Joins path segments cleanly with `'/'`, omitting empty segments and
+      # stripping leading/trailing `'/'` from each segment.
+      def join(*parts : String) : String
+        String.build do |io|
+          first = true
+          parts.each do |part|
+            cleaned = part.strip('/')
+            next if cleaned.empty?
+            io << '/' unless first
+            io << cleaned
+            first = false
+          end
+        end
+      end
+
+      # Formats a Hive-style partition directory prefix `"k1=v1/k2=v2/"` (or
+      # `""` when empty), substituting `"__HIVE_DEFAULT_PARTITION__"` for `nil`
+      # partition values.
+      def hive_partition_prefix(
+        partition_values : Hash(String, String?) | Hash(String, String),
+      ) : String
+        return "" if partition_values.empty?
+        String.build do |io|
+          partition_values.each do |k, v|
+            io << k << '=' << (v.nil? ? HIVE_DEFAULT_PARTITION : v) << '/'
+          end
+        end
       end
     end
 

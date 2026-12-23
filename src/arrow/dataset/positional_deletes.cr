@@ -228,6 +228,80 @@ module Arrow
         load_single_file_positions(store, pairs, pool: pool, meta_cache: meta_cache)
       end
 
+      # Writes a standard 2-column `(file_path : Utf8View, pos : Int64)` Parquet
+      # positional-delete file to `store` at `full_path`, deduplicating and
+      # sorting row positions per data file. Releases all temporary Arrow buffers
+      # before returning `{written_bytes, deleted_row_count}`.
+      def write_parquet_delete_file(
+        store : ::ObjectStore,
+        full_path : String,
+        deletes_by_file : Hash(String, Array(Int64)),
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+      ) : {Int64, Int64}
+        paths = [] of String
+        positions = [] of Int64
+        deletes_by_file.each do |fp, pos_list|
+          next if pos_list.empty?
+          pos_list.uniq.sort.each do |pos|
+            paths << fp
+            positions << pos
+          end
+        end
+
+        if paths.empty?
+          raise ArgumentError.new("Cannot write an empty positional delete file")
+        end
+
+        pos_schema = Arrow::Schema.new([
+          Arrow::Field.new("file_path", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("pos", Arrow::DataType.int64, nullable: false),
+        ])
+
+        fp_col : Arrow::ColumnArray? = nil
+        pos_col : Arrow::ColumnArray? = nil
+        batch : Arrow::RecordBatch? = nil
+        begin
+          fp_col = Arrow::Utf8ViewArray.from_values(paths, pool: pool)
+          pos_col = Arrow::Int64Array.from_values(positions, pool: pool)
+          batch = Arrow::RecordBatch.new(pos_schema, [fp_col.not_nil!, pos_col.not_nil!], paths.size)
+          fp_col = nil
+          pos_col = nil
+
+          written_bytes = ParquetIO.write_batches(
+            store,
+            full_path,
+            pos_schema,
+            [batch],
+            pool: pool,
+            options: options,
+          )
+          {written_bytes, paths.size.to_i64}
+        ensure
+          batch.try(&.release)
+          fp_col.try(&.release)
+          pos_col.try(&.release)
+        end
+      end
+
+      # Convenience overload writing positional deletes targeting a single data file.
+      def write_single_file_deletes(
+        store : ::ObjectStore,
+        full_path : String,
+        data_file_path : String,
+        positions : Array(Int64),
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+      ) : {Int64, Int64}
+        write_parquet_delete_file(
+          store,
+          full_path,
+          {data_file_path => positions},
+          pool: pool,
+          options: options,
+        )
+      end
+
       # Returns `{start_idx, end_idx}` half-open slice indices into `sorted_deletes`
       # covering deleted positions in `[rg_start_row, rg_start_row + rg_row_count)`,
       # or `nil` if no rows in this row group are deleted. Runs in O(log D).
