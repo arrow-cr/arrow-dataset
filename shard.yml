@@ -1,0 +1,37 @@
+name: arrow-dataset
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Shared Arrow dataset and multi-file Parquet scan engine (`Arrow::Dataset::Table`,
+  `Arrow::Dataset::ScanPlan`, `DirectParquetStream`, `ParallelParquetStream`,
+  `PositionalDeletes`, `FileDataset`, `ParquetDataset`) for Crystal Arrow and
+  lakehouse table formats (`arrow-delta`, `arrow-iceberg`, `arrow-ducklake`).
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+  arrow-stats:
+    github: arrow-cr/arrow-stats
+    branch: main
+  arrow-file:
+    github: arrow-cr/arrow-file
+    branch: main
+  arrow-parquet:
+    github: arrow-cr/arrow-parquet
+    branch: main
+  object-store:
+    github: object-store-cr/object-store
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
