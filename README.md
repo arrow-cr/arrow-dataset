@@ -25,7 +25,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-dataset:
     github: arrow-cr/arrow-dataset
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:** `libzstd-dev` and `pkg-config` (via `arrow-parquet`).
