@@ -34,8 +34,6 @@ module Arrow
 
       # Executes this scan plan and collects all resulting `Arrow::RecordBatch`es.
       # Caller owns the returned batches and must call `#release` on each.
-      # Scans this table and materializes all resulting `Arrow::RecordBatch`es.
-      # Caller owns and must call `#release` on each returned batch.
       def read_batches(
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
@@ -208,11 +206,19 @@ module Arrow
     # )
     # ```
     struct SnapshotInfo
+      # Unique snapshot or commit version identifier.
       getter id : Int64
+
+      # Commit timestamp in Unix epoch milliseconds, if recorded by the format.
       getter timestamp_ms : Int64?
+
+      # Identifier of the immediate parent snapshot, or `nil` for the initial snapshot.
       getter parent_id : Int64?
+
+      # High-level write operation name (for example `"append"`, `"overwrite"`, or `"delete"`), if available.
       getter operation : String?
 
+      # Creates a new `SnapshotInfo` descriptor for snapshot `id`.
       def initialize(
         @id : Int64,
         @timestamp_ms : Int64? = nil,

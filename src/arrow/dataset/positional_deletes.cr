@@ -4,8 +4,19 @@ module Arrow
     #
     # - `SelectionVector`: attaches a zero-copy `Arrow::SelectionVector` (used by Iceberg).
     # - `Materialize`: gathers surviving rows via `Arrow::Kernels.take` (used by DuckLake).
+    #
+    # ```
+    # ds = Arrow::Dataset::ParquetDataset.new(
+    #   store: store,
+    #   files: tasks,
+    #   delete_mode: Arrow::Dataset::DeleteMode::Materialize,
+    # )
+    # ```
     enum DeleteMode : UInt8
+      # Attaches a zero-copy `Arrow::SelectionVector` filtering out deleted rows.
       SelectionVector
+
+      # Materializes surviving rows into compact column buffers via `Arrow::Kernels.take`.
       Materialize
     end
 
@@ -382,6 +393,17 @@ module Arrow
       # - Otherwise returns a new `RecordBatch` (with either a zero-copy
       #   `SelectionVector` or materialized columns via `Arrow::Kernels.take`),
       #   cleanly releasing the original `batch`.
+      #
+      # ```
+      # filtered = Arrow::Dataset::PositionalDeletes.apply(
+      #   batch,
+      #   rg_start_row: 0_i64,
+      #   sorted_deletes: [1_i64, 3_i64],
+      #   pool: pool,
+      #   mode: Arrow::Dataset::DeleteMode::SelectionVector,
+      # )
+      # filtered.try(&.release)
+      # ```
       def apply(
         batch : Arrow::RecordBatch,
         rg_start_row : Int64,

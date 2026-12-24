@@ -15,6 +15,8 @@ require "./arrow/dataset/parquet_io"
 require "./arrow/dataset/positional_deletes"
 require "./arrow/dataset/parquet_scan"
 
+# Top-level namespace for Apache Arrow Crystal shards, including
+# `Arrow::Dataset` for multi-file dataset scanning and lakehouse abstractions.
 module Arrow
   # Shared Arrow dataset interfaces, lakehouse contracts, and multi-file
   # Parquet scan engine used across `arrow-delta`, `arrow-iceberg`,
@@ -40,6 +42,7 @@ module Arrow
   # results.each(&.release)
   # ```
   module Dataset
+    # Semantic version string of the `arrow-dataset` shard.
     VERSION = "0.1.0"
   end
 end

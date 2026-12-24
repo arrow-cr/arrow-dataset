@@ -1,15 +1,43 @@
 module Arrow
   module Dataset
     # Descriptor for a single Parquet data file within a multi-file scan plan.
+    #
+    # Carries physical file location and byte size along with optional lakehouse
+    # metadata such as known row count, Hive/table partition values, positional
+    # deletes (eager positions or lazy delete-file references), and logical-to-physical
+    # column name mappings for schema evolution.
+    #
+    # ```
+    # task = Arrow::Dataset::ParquetFileTask.new(
+    #   path: "warehouse/region=us/part-0.parquet",
+    #   size: 4096_i64,
+    #   row_count: 1000_i64,
+    #   partition_values: {"region" => "us"} of String => String?,
+    # )
+    # ```
     struct ParquetFileTask
+      # Object-store path to the Parquet data file.
       getter path : String
+
+      # Known byte size of the Parquet file (used for metadata caching and whole-file reads).
       getter size : Int64
+
+      # Optional known total row count of the file (enables zero-I/O partition/null synthesis).
       getter row_count : Int64?
+
+      # Optional map of partition column names to string-encoded scalar values (`nil` for null partition).
       getter partition_values : Hash(String, String?)?
+
+      # Optional sorted, deduplicated 0-based row positions to exclude when scanning this file.
       getter deleted_positions : Array(Int64)?
+
+      # Optional logical-to-physical column name mapping for renamed columns across files.
       getter column_mapping : Hash(String, String)?
+
+      # Optional per-file positional delete Parquet files as `{path, size}` pairs loaded lazily at scan time.
       getter delete_file_paths : Array({String, Int64})?
 
+      # Creates a `ParquetFileTask` describing a single Parquet file to scan.
       def initialize(
         @path : String,
         @size : Int64,
@@ -25,22 +53,63 @@ module Arrow
     # Result of `ParquetScanHelpers.prepare_file_scan`, encapsulating either an
     # empty/pruned file, a zero-I/O synthesized batch (partition/null columns only),
     # or an open file handle + surviving row groups ready to decode.
+    #
+    # ```
+    # prep = Arrow::Dataset::ParquetScanHelpers.prepare_file_scan(
+    #   store: store,
+    #   out_schema: schema,
+    #   task: task,
+    #   predicates: [] of Arrow::Predicate,
+    #   pool: pool,
+    #   scratch: scratch,
+    #   narrow_projection: false,
+    # )
+    # begin
+    #   if prep.status.ready?
+    #     puts "Surviving row groups: #{prep.rgs.not_nil!.size}"
+    #   end
+    # ensure
+    #   prep.close_io
+    # end
+    # ```
     struct PreparedFileScan
+      # Preparation outcome determining how the caller should process the file.
       enum Status : UInt8
+        # All row groups were pruned or the file has no rows to emit.
         Empty
+
+        # No projected columns reside in the Parquet file; synthesize rows from partition values / nulls.
         SynthesizeOnly
+
+        # File IO is open and `#rgs` contains surviving row groups ready to decode.
         Ready
       end
 
+      # Preparation outcome (`Empty`, `SynthesizeOnly`, or `Ready`).
       getter status : Status
+
+      # Open readable `IO` positioned over the Parquet file when `#status` is `Status::Ready`.
       getter io : IO?
+
+      # Returns `true` if `#io` is an owned streaming handle that must be closed by `#close_io`.
       getter? owned_io : Bool
+
+      # Physical `Arrow::Schema` decoded from the Parquet file footer when `#status` is `Status::Ready`.
       getter file_schema : Arrow::Schema?
+
+      # Mapping from each output schema field index to its 0-based physical column index (or `-1` if absent).
       getter out_map : Array(Int32)?
+
+      # Surviving `{row_group_meta, file_row_offset}` pairs after statistics and Bloom-filter pruning.
       getter rgs : Array({Arrow::Parquet::RowGroupMeta, Int64})?
+
+      # Merged sorted deleted row positions applicable to this file, if any.
       getter file_deletes : Array(Int64)?
+
+      # Total row count to synthesize when `#status` is `Status::SynthesizeOnly`.
       getter synthesized_rows : Int64
 
+      # Creates a `PreparedFileScan` descriptor for the given `status` and scan state.
       def initialize(
         @status : Status,
         @io : IO? = nil,
@@ -53,6 +122,7 @@ module Arrow
       )
       end
 
+      # Closes `#io` if it is present and owned by this scan (`#owned_io?` is `true`).
       def close_io : Nil
         if io = @io
           io.close if @owned_io
@@ -64,6 +134,14 @@ module Arrow
     # Bloom-filter pruning, partition-column synthesis, and null-fill decoding
     # helpers used by `DirectParquetStream`, `ParallelParquetStream`, and
     # lakehouse table readers (`arrow-delta`, `arrow-iceberg`, `arrow-ducklake`).
+    #
+    # ```
+    # out_map, any_present = Arrow::Dataset::ParquetScanHelpers.build_out_to_file_map(
+    #   out_schema,
+    #   file_schema,
+    #   case_insensitive: true,
+    # )
+    # ```
     module ParquetScanHelpers
       extend self
 
@@ -171,6 +249,9 @@ module Arrow
         end
       end
 
+      # Reads Parquet footer metadata and derives its `Arrow::Schema` from `io`,
+      # consulting and populating `meta_cache` keyed by `{full_path, expected_size}`
+      # when provided.
       def load_metadata_from_io(
         io : IO,
         full_path : String,
@@ -678,9 +759,28 @@ module Arrow
     # a list of `ParquetFileTask`s with `FastParquetIO`, `ParquetScratchPool`,
     # `ParquetMetaCache`, row-group & Bloom-filter pruning, schema evolution,
     # partition column synthesis, positional deletes, row limits, and cancellation.
+    #
+    # ```
+    # stream = Arrow::Dataset::DirectParquetStream.new(
+    #   store: store,
+    #   full_schema: schema,
+    #   schema: schema,
+    #   files: tasks,
+    #   pool: pool,
+    # )
+    # begin
+    #   while batch = stream.next_batch
+    #     puts batch.row_count
+    #     batch.release
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class DirectParquetStream
       include Arrow::BatchStream
 
+      # Projected output `Arrow::Schema` emitted by this stream.
       getter schema : Arrow::Schema
 
       @store : ::ObjectStore
@@ -712,6 +812,10 @@ module Arrow
       @cur_file_deletes : Array(Int64)? = nil
       @cur_partition_values : Hash(String, String?)? = nil
 
+      # Creates a synchronous `DirectParquetStream` over `files` in `store`.
+      #
+      # Acquires a reusable `ScanScratch` from `ParquetScratchPool`, which is
+      # automatically returned when `#close` is called or the stream reaches EOF.
       def initialize(
         @store : ::ObjectStore,
         @full_schema : Arrow::Schema,
@@ -910,11 +1014,24 @@ module Arrow
       # - Supports both unordered high-throughput streaming (`preserve_order: false`)
       #   and deterministic per-file ordering (`preserve_order: true`).
       # - Zero `MemoryPool` leaks on normal EOF, `limit` stop, early `close()`, or error.
+      #
+      # ```
+      # stream = Arrow::Dataset::ParallelParquetStream.spawn(
+      #   store: store,
+      #   full_schema: schema,
+      #   out_schema: schema,
+      #   files: tasks,
+      #   pool: pool,
+      # )
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       class ParallelParquetStream
         include Arrow::BatchStream
 
         private alias Message = Arrow::RecordBatch | Exception
 
+        # Projected output `Arrow::Schema` emitted by this stream.
         getter schema : Arrow::Schema
 
         @shared_channel : Channel(Message)?
@@ -927,6 +1044,8 @@ module Arrow
         @done : WaitGroup
         @closed = Atomic(Bool).new(false)
 
+        # Spawns parallel worker fibers across `pctx` (or `ParallelScanContext.resolve`)
+        # to decode `files` concurrently and returns the pull-based `ParallelParquetStream`.
         def self.spawn(
           store : ::ObjectStore,
           full_schema : Arrow::Schema,
@@ -1148,6 +1267,8 @@ module Arrow
           end
         end
 
+        # Initializes a `ParallelParquetStream` around pre-created worker channels
+        # and synchronization primitives; callers should normally use `.spawn`.
         def initialize(
           @schema : Arrow::Schema,
           @shared_channel : Channel(Message)?,
@@ -1254,26 +1375,65 @@ module Arrow
     # Ready-to-use multi-file Parquet `Arrow::Dataset::ScanPlan` usable directly
     # by `ParquetDataset` and lakehouse tables (`arrow-delta`, `arrow-iceberg`,
     # `arrow-ducklake`).
+    #
+    # ```
+    # plan = Arrow::Dataset::ParquetScanPlan.new(
+    #   store: store,
+    #   full_schema: schema,
+    #   files: tasks,
+    #   projection: [0],
+    #   predicates: [Arrow::Predicate.gt("id", 10_i64)],
+    #   limit: 50_i64,
+    # )
+    # puts plan.describe
+    # batches = plan.read_batches(pool: pool)
+    # batches.each(&.release)
+    # ```
     class ParquetScanPlan
       include ScanPlan
 
+      # Backing `::ObjectStore` from which Parquet data and delete files are read.
       getter store : ::ObjectStore
+
+      # Full unprojected table `Arrow::Schema`.
       getter full_schema : Arrow::Schema
+
+      # Output `Arrow::Schema` produced by this plan (projected if `#projection` is set).
       getter schema : Arrow::Schema
+
+      # Surviving `ParquetFileTask` entries scheduled to be scanned.
       getter files : Array(ParquetFileTask)
+
+      # Number of files eliminated by partition or statistics pruning before execution.
       getter pruned_files : Int32
+
+      # Optional 0-based column indices into `#full_schema` selected by this plan.
       getter projection : Array(Int32)?
+
+      # Predicates pushed down to row-group statistics and Bloom-filter pruning.
       getter predicates : Array(Arrow::Predicate)
+
+      # Optional maximum number of rows to emit across all files.
       getter limit : Int64?
+
+      # Strategy used to apply positional deletes (`DeleteMode::SelectionVector` or `DeleteMode::Materialize`).
       getter delete_mode : DeleteMode
+
+      # Returns `true` when parallel scans must preserve the input `#files` order.
       getter? preserve_order : Bool
+
+      # Returns `true` when physical column resolution falls back to case-insensitive matching.
       getter? case_insensitive : Bool
+
+      # Human-readable plan prefix used by `#describe` (for example `"ParquetDatasetScan"`).
       getter label : String
 
       @meta_cache : ParquetMetaCache?
       @bloom_cache : Arrow::Parquet::BloomFilterCache?
       @metrics : Arrow::Stats::ReadMetrics?
 
+      # Creates a `ParquetScanPlan` over `files` in `store` with optional
+      # projection, predicates, limit, caches, delete mode, and ordering options.
       def initialize(
         @store : ::ObjectStore,
         @full_schema : Arrow::Schema,
@@ -1379,9 +1539,23 @@ module Arrow
 
     # Sequential multi-file `Arrow::BatchStream` backed by any `Arrow::File::Format`
     # (Parquet, Avro, ORC, Vortex, IPC, etc.).
+    #
+    # ```
+    # stream = Arrow::Dataset::MultiFileStream.new(
+    #   store: store,
+    #   format: format,
+    #   schema: schema,
+    #   paths: ["events/part-0.parquet", "events/part-1.parquet"],
+    #   limit: 100_i64,
+    #   pool: pool,
+    # )
+    # batches = stream.collect_batches
+    # batches.each(&.release)
+    # ```
     class MultiFileStream
       include Arrow::BatchStream
 
+      # Output `Arrow::Schema` emitted by this stream.
       getter schema : Arrow::Schema
 
       @store : ::ObjectStore
@@ -1401,6 +1575,7 @@ module Arrow
       @cur_owned_io : Bool = false
       @cur_stream : Arrow::BatchStream? = nil
 
+      # Creates a sequential `MultiFileStream` reading `paths` from `store` via `format`.
       def initialize(
         @store : ::ObjectStore,
         @format : Arrow::File::Format,
@@ -1504,21 +1679,53 @@ module Arrow
     end
 
     # Generic format-agnostic `Arrow::Dataset::ScanPlan` over any `Arrow::File::Format`.
+    #
+    # ```
+    # plan = Arrow::Dataset::FileScanPlan.new(
+    #   store: store,
+    #   format: format,
+    #   full_schema: schema,
+    #   paths: ["events/part-0.ipc"],
+    #   projection: [0],
+    #   limit: 25_i64,
+    # )
+    # puts plan.describe
+    # batches = plan.read_batches(pool: pool)
+    # batches.each(&.release)
+    # ```
     class FileScanPlan
       include ScanPlan
 
+      # Backing `::ObjectStore` storing the dataset files.
       getter store : ::ObjectStore
+
+      # `Arrow::File::Format` implementation used to open each file.
       getter format : Arrow::File::Format
+
+      # Full unprojected dataset `Arrow::Schema`.
       getter full_schema : Arrow::Schema
+
+      # Output `Arrow::Schema` produced by this plan (projected if `#projection` is set).
       getter schema : Arrow::Schema
+
+      # Object-store file paths scheduled to be scanned.
       getter paths : Array(String)
+
+      # Number of files eliminated prior to execution.
       getter pruned_files : Int32
+
+      # Optional 0-based column indices into `#full_schema` selected by this plan.
       getter projection : Array(Int32)?
+
+      # Predicates forwarded to the underlying `Arrow::File::Format` reader.
       getter predicates : Array(Arrow::Predicate)
+
+      # Optional maximum number of rows to emit across all files.
       getter limit : Int64?
 
       @metrics : Arrow::Stats::ReadMetrics?
 
+      # Creates a `FileScanPlan` scanning `paths` in `store` using `format`.
       def initialize(
         @store : ::ObjectStore,
         @format : Arrow::File::Format,
@@ -1596,13 +1803,27 @@ module Arrow
     class FileDataset
       include Table
 
+      # Backing `::ObjectStore` containing the dataset files.
       getter store : ::ObjectStore
+
+      # Sorted or explicit list of object-store file paths in this dataset.
       getter paths : Array(String)
+
+      # `Arrow::File::Format` used to inspect metadata and read batches.
       getter format : Arrow::File::Format
+
+      # Dataset `Arrow::Schema` (either provided explicitly or inferred from the first file).
       getter schema : Arrow::Schema
 
       @metrics : Arrow::Stats::ReadMetrics?
 
+      # Discovers all objects under `prefix` in `store` whose extensions match
+      # `format.file_extensions` and builds a `FileDataset` in sorted path order.
+      #
+      # ```
+      # ds = Arrow::Dataset::FileDataset.from_prefix(store, "events", format)
+      # puts ds.paths.size
+      # ```
       def self.from_prefix(
         store : ::ObjectStore,
         prefix : String,
@@ -1618,6 +1839,10 @@ module Arrow
         new(store, matched, format, schema: schema, metrics: metrics)
       end
 
+      # Creates a `FileDataset` over explicit object-store `paths` using `format`.
+      #
+      # When `schema` is omitted, infers the schema from the first file in `paths`
+      # (raising `Arrow::Error` if `paths` is empty).
       def initialize(
         @store : ::ObjectStore,
         paths : Array(String),
@@ -1629,6 +1854,8 @@ module Arrow
         @schema = schema || infer_schema!
       end
 
+      # Builds a `FileScanPlan` applying optional column projection, normalized
+      # predicates, and row `limit`.
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -1683,17 +1910,41 @@ module Arrow
     class ParquetDataset
       include Table
 
+      # Backing `::ObjectStore` storing the Parquet files.
       getter store : ::ObjectStore
+
+      # `ParquetFileTask` descriptors belonging to this dataset.
       getter files : Array(ParquetFileTask)
+
+      # Dataset `Arrow::Schema` (provided explicitly or inferred from the first Parquet file).
       getter schema : Arrow::Schema
+
+      # Shared `ParquetMetaCache` used to cache Parquet footers across scans.
       getter meta_cache : ParquetMetaCache
+
+      # Positional delete application strategy (`DeleteMode::SelectionVector` or `DeleteMode::Materialize`).
       getter delete_mode : DeleteMode
+
+      # Returns `true` when parallel scans must preserve `#files` order.
       getter? preserve_order : Bool
+
+      # Returns `true` when physical column resolution falls back to case-insensitive matching.
       getter? case_insensitive : Bool
 
       @bloom_cache : Arrow::Parquet::BloomFilterCache?
       @metrics : Arrow::Stats::ReadMetrics?
 
+      # Builds a `ParquetDataset` from explicit object-store `paths`, probing each
+      # file's byte size via `store.head_size`.
+      #
+      # ```
+      # ds = Arrow::Dataset::ParquetDataset.from_paths(
+      #   store,
+      #   ["warehouse/part-0.parquet", "warehouse/part-1.parquet"],
+      # )
+      # batches = ds.read_batches(pool: pool)
+      # batches.each(&.release)
+      # ```
       def self.from_paths(
         store : ::ObjectStore,
         paths : Array(String),
@@ -1722,6 +1973,8 @@ module Arrow
         )
       end
 
+      # Discovers all `.parquet` objects under `prefix` in `store` in sorted order
+      # and builds a `ParquetDataset`.
       def self.from_prefix(
         store : ::ObjectStore,
         prefix : String = "",
@@ -1747,6 +2000,10 @@ module Arrow
         )
       end
 
+      # Creates a `ParquetDataset` from explicit `ParquetFileTask` descriptors.
+      #
+      # When `schema` is omitted, infers the schema from the first file in `files`
+      # (raising `Arrow::Error` if `files` is empty).
       def initialize(
         @store : ::ObjectStore,
         files : Array(ParquetFileTask),
@@ -1762,6 +2019,8 @@ module Arrow
         @schema = schema || infer_schema!
       end
 
+      # Builds a `ParquetScanPlan` applying optional column projection,
+      # partition-value file pruning, predicate pushdown, and row `limit`.
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,

@@ -16,11 +16,27 @@ module Arrow
 
     # Marker module mixed into missing-table / missing-object / missing-snapshot
     # exceptions across lakehouse table formats.
+    #
+    # ```
+    # begin
+    #   catalog.open_table(["analytics"], "missing_table")
+    # rescue ex : Arrow::Dataset::NotFoundError
+    #   puts "Table not found: #{ex.message}"
+    # end
+    # ```
     module NotFoundError
     end
 
     # Marker module mixed into duplicate-table / duplicate-namespace / duplicate-commit
     # exceptions across lakehouse table formats.
+    #
+    # ```
+    # begin
+    #   # create table or namespace in Delta, Iceberg, or DuckLake
+    # rescue ex : Arrow::Dataset::AlreadyExistsError
+    #   # handle already-existing resource uniformly
+    # end
+    # ```
     module AlreadyExistsError
     end
 

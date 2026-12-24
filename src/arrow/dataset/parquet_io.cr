@@ -1,27 +1,50 @@
 module Arrow
   module Dataset
-    # Cached immutable Parquet footer metadata + derived `Arrow::Schema` for a data file.
+    # Cached immutable Parquet footer metadata and derived `Arrow::Schema` for a data file.
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # cached = Arrow::Dataset::CachedParquetMeta.new(meta, meta.to_arrow_schema)
+    # puts cached.schema.column_names
+    # ```
     struct CachedParquetMeta
+      # Parsed Parquet file footer metadata (row groups, column chunks, and statistics).
       getter metadata : Arrow::Parquet::FileMetaData
+
+      # `Arrow::Schema` derived from `#metadata`.
       getter schema : Arrow::Schema
 
+      # Creates a cache entry pairing Parquet `metadata` with its derived Arrow `schema`.
       def initialize(@metadata : Arrow::Parquet::FileMetaData, @schema : Arrow::Schema)
       end
     end
 
     # Thread-safe cache of immutable Parquet `FileMetaData` keyed by `{path, size}`.
+    #
+    # ```
+    # cache = Arrow::Dataset::ParquetMetaCache.new
+    # entry = cache.fetch("data/part-0.parquet", file_size) do
+    #   meta = Arrow::Parquet::Reader.read_metadata(io)
+    #   Arrow::Dataset::CachedParquetMeta.new(meta, meta.to_arrow_schema)
+    # end
+    # puts entry.metadata.num_rows
+    # ```
     class ParquetMetaCache
       @lock = Sync::RWLock.new
       @entries = Hash({String, Int64}, CachedParquetMeta).new
 
+      # Looks up a cached entry by `{path, size}`, returning `nil` on a cache miss.
       def get(path : String, size : Int64) : CachedParquetMeta?
         @lock.read { @entries[{path, size}]? }
       end
 
+      # Stores `entry` under `{path, size}` and returns `entry`.
       def put(path : String, size : Int64, entry : CachedParquetMeta) : CachedParquetMeta
         @lock.write { @entries[{path, size}] = entry }
       end
 
+      # Returns the cached entry for `{path, size}`, or yields to build, cache,
+      # and return a new `CachedParquetMeta` on a miss.
       def fetch(path : String, size : Int64, & : -> CachedParquetMeta) : CachedParquetMeta
         if cached = get(path, size)
           return cached
@@ -30,27 +53,51 @@ module Arrow
         put(path, size, entry)
       end
 
+      # Removes all cached entries from this cache.
       def clear : Nil
         @lock.write { @entries.clear }
       end
 
+      # Returns the number of cached file entries currently stored.
       def size : Int32
         @lock.read { @entries.size }
       end
     end
 
     # Reusable per-worker scratch buffers for direct Parquet file reads and decoding.
+    #
+    # Acquire instances through `ParquetScratchPool.with_scratch` so buffers and
+    # codec contexts are reused across scans and oversized buffers are trimmed
+    # automatically on release.
+    #
+    # ```
+    # scratch = Arrow::Dataset::ScanScratch.new
+    # begin
+    #   buf = scratch.ensure_read_buf(4096)
+    #   scratch.trim_oversized
+    # ensure
+    #   scratch.close
+    # end
+    # ```
     class ScanScratch
+      # Maximum retained byte capacity per scratch buffer before `#trim_oversized`
+      # releases it back to GC.
       MAX_RETAINED_BYTES = 4 * 1024 * 1024
 
+      # Underlying Parquet column/page reader scratch buffers and reusable codec state.
       getter reader : Arrow::Parquet::Reader::Scratch
+
+      # Reusable byte buffer backing whole-file reads via `FastParquetIO`.
       property read_buf : Bytes
 
+      # Allocates a fresh `ScanScratch` with an empty read buffer and Parquet reader scratch.
       def initialize
         @reader = Arrow::Parquet::Reader::Scratch.new
         @read_buf = Bytes.empty
       end
 
+      # Ensures `#read_buf` holds at least `size` bytes (growing geometrically as
+      # needed) and returns a `size`-byte leading slice.
       def ensure_read_buf(size : Int32) : Bytes
         if @read_buf.size < size
           cap = Math.max(size, @read_buf.size * 2)
@@ -59,6 +106,8 @@ module Arrow
         @read_buf[0, size]
       end
 
+      # Resets `#read_buf` and internal compression/decompression buffers to
+      # `Bytes.empty` if any exceed `MAX_RETAINED_BYTES`.
       def trim_oversized : Nil
         if @read_buf.size > MAX_RETAINED_BYTES
           @read_buf = Bytes.empty
@@ -71,6 +120,7 @@ module Arrow
         end
       end
 
+      # Releases native codec contexts held by `#reader`.
       def close : Nil
         @reader.close
       end
@@ -78,19 +128,32 @@ module Arrow
 
     # Thread-safe bounded pool of `ScanScratch` instances to avoid repeated GC
     # allocations of page decompression buffers, Zstd contexts, and file read buffers.
+    #
+    # ```
+    # Arrow::Dataset::ParquetScratchPool.with_scratch do |scratch|
+    #   raw, loaded = Arrow::Dataset::FastParquetIO.try_read_whole_file(
+    #     store, "data/part-0.parquet", file_size, scratch, narrow_projection: false
+    #   )
+    # end
+    # ```
     module ParquetScratchPool
       extend self
 
+      # Maximum number of `ScanScratch` instances retained in the global pool.
       MAX_POOLED = 32
       @@mutex = Sync::Mutex.new
       @@pool = Array(ScanScratch).new(MAX_POOLED)
 
+      # Pops a pooled `ScanScratch` if available, or allocates a new one.
+      # Callers must return it via `#release` (or prefer `#with_scratch`).
       def acquire : ScanScratch
         @@mutex.synchronize do
           @@pool.pop?
         end || ScanScratch.new
       end
 
+      # Trims oversized buffers on `sc` and returns it to the pool if under
+      # `MAX_POOLED`, otherwise closes its native resources.
       def release(sc : ScanScratch) : Nil
         sc.trim_oversized
         kept = @@mutex.synchronize do
@@ -104,6 +167,8 @@ module Arrow
         sc.close unless kept
       end
 
+      # Acquires a `ScanScratch`, yields it to the block, and guarantees release
+      # back to the pool when the block exits.
       def with_scratch(& : ScanScratch -> T) : T forall T
         sc = acquire
         begin
@@ -114,14 +179,32 @@ module Arrow
       end
     end
 
-    # Fast single-open whole-file read helper for small/medium Parquet files.
-    # Returns `{bytes, true}` when loaded directly into memory, or `{Bytes.empty, false}`
-    # when the caller should fall back to streaming `store.open_read_io`.
+    # Fast single-open whole-file read helper for small/medium Parquet files and
+    # lakehouse metadata files.
+    #
+    # ```
+    # Arrow::Dataset::ParquetScratchPool.with_scratch do |scratch|
+    #   raw, loaded = Arrow::Dataset::FastParquetIO.try_read_whole_file(
+    #     store, "data/part-0.parquet", file_size, scratch, narrow_projection: false
+    #   )
+    #   io = loaded ? IO::Memory.new(raw, writable: false) : store.open_read_io("data/part-0.parquet")
+    #   io.close unless loaded
+    # end
+    # ```
     module FastParquetIO
       extend self
 
+      # Upper byte-size threshold (`8 MiB`) for eager whole-file reads from
+      # `ObjectStore::LocalObjectStore`.
       MAX_WHOLE_FILE_BYTES = 8_i64 * 1024 * 1024
 
+      # Attempts to read `full_path` completely into memory (zero-copy for
+      # `MemoryObjectStore`, or single-`open`/`read` into `scratch` for local
+      # files up to `MAX_WHOLE_FILE_BYTES` when `narrow_projection` is `false`).
+      #
+      # Returns `{bytes, true}` when loaded directly into memory, or
+      # `{Bytes.empty, false}` when the caller should fall back to streaming
+      # `store.open_read_io`.
       def try_read_whole_file(
         store : ::ObjectStore,
         full_path : String,
@@ -284,6 +367,7 @@ module Arrow
     module StorePaths
       extend self
 
+      # Hive sentinel value substituted when formatting `nil` partition values.
       HIVE_DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 
       # Resolves `rel` against `base`, stripping extraneous leading/trailing `/`
@@ -330,14 +414,25 @@ module Arrow
     {% if flag?(:execution_context) %}
       # Lazily initialized shared parallel execution context (up to 16 workers)
       # used for multi-file Parquet decoding under `-Dexecution_context`.
+      #
+      # ```
+      # if ctx = Arrow::Dataset::ParallelScanContext.resolve
+      #   puts "Parallel scan workers available: #{ctx.capacity}"
+      # end
+      # ```
       module ParallelScanContext
         extend self
 
+        # Maximum number of worker threads spawned by the shared parallel scan context.
         MAX_WORKERS = 16
 
         @@mutex = Sync::Mutex.new
         @@ctx = Atomic(Fiber::ExecutionContext::Parallel?).new(nil)
 
+        # Resolves the `Fiber::ExecutionContext::Parallel` to use for multi-file
+        # Parquet scanning, reusing the caller's parallel context if active or
+        # lazily initializing a shared worker pool (up to `MAX_WORKERS`).
+        # Returns `nil` when parallel execution is unavailable or single-threaded.
         def resolve : Fiber::ExecutionContext::Parallel?
           caller_ctx = Fiber::ExecutionContext.current
           if caller_ctx.is_a?(Fiber::ExecutionContext::Parallel) && caller_ctx.capacity > 1
