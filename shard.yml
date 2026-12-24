@@ -5,10 +5,12 @@ authors:
   - Stephen Belanger
 
 description: |
-  Shared Arrow dataset and multi-file Parquet scan engine (`Arrow::Dataset::Table`,
-  `Arrow::Dataset::ScanPlan`, `DirectParquetStream`, `ParallelParquetStream`,
-  `PositionalDeletes`, `FileDataset`, `ParquetDataset`) for Crystal Arrow and
-  lakehouse table formats (`arrow-delta`, `arrow-iceberg`, `arrow-ducklake`).
+  Shared Arrow dataset abstractions, lakehouse contracts, and multi-file
+  Parquet scan engine (`Table`, `WritableTable`, `VersionedTable`, `Catalog`,
+  `ScanPlan`, `OCC`, `ParquetIO`, `PositionalDeletes`, `FastJson`,
+  `DirectParquetStream`, `ParallelParquetStream`, `FileDataset`,
+  `ParquetDataset`) for Crystal Arrow (`arrow-delta`, `arrow-iceberg`,
+  `arrow-ducklake`).
 
 dependencies:
   arrow-array:

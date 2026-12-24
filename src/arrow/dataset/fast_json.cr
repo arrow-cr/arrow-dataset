@@ -8,6 +8,16 @@ module Arrow
     # without constructing intermediate `String` or `JSON::Any` objects, returning
     # `nil` (or `ok = false`) on malformed or unsupported syntax so callers can
     # cleanly fall back to `JSON::PullParser`.
+    #
+    # ```
+    # raw = %({"minValues":{"id":10},"maxValues":{"id":99}}).to_slice
+    # ptr = raw.to_unsafe
+    # if sec = Arrow::Dataset::FastJson.find_object_section(ptr, raw.size, "minValues")
+    #   if val = Arrow::Dataset::FastJson.find_field_value(ptr, sec[0], sec[1], "id")
+    #     min_id, _ = Arrow::Dataset::FastJson.read_i64(ptr, val[0], val[1]).not_nil!
+    #   end
+    # end
+    # ```
     module FastJson
       extend self
 
@@ -35,6 +45,7 @@ module Arrow
         b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
       end
 
+      # Advances past ASCII JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) starting at `pos`.
       @[AlwaysInline]
       def skip_ws(ptr : Pointer(UInt8), pos : Int32, n : Int32) : Int32
         i = pos
@@ -44,6 +55,7 @@ module Arrow
         i
       end
 
+      # Compares the byte slice `[key_start, key_start + key_len)` against `expected` without allocating.
       @[AlwaysInline]
       def match_key?(ptr : Pointer(UInt8), key_start : Int32, key_len : Int32, expected : String) : Bool
         return false unless key_len == expected.bytesize
@@ -260,6 +272,7 @@ module Arrow
         {parsed, i}
       end
 
+      # Reads a JSON boolean literal (`true` or `false`). Returns `{value, next_pos}` or `nil`.
       @[AlwaysInline]
       def read_bool(ptr : Pointer(UInt8), pos : Int32, n : Int32) : {Bool, Int32}?
         if pos + 4 <= n && match_key?(ptr, pos, 4, "true")

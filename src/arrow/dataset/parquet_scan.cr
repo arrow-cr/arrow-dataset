@@ -1587,6 +1587,12 @@ module Arrow
 
     # Generic multi-file read-only `Arrow::Dataset::Table` over any `::ObjectStore`
     # and `Arrow::File::Format` (Parquet, Avro, ORC, Vortex, IPC, etc.).
+    #
+    # ```
+    # ds = Arrow::Dataset::FileDataset.from_prefix(store, "events", format)
+    # batches = ds.read_batches(columns: ["id"], limit: 100_i64, pool: pool)
+    # batches.each(&.release)
+    # ```
     class FileDataset
       include Table
 
@@ -1667,6 +1673,13 @@ module Arrow
     # Fast-path multi-file Parquet `Arrow::Dataset::Table` backed by `ParquetScanPlan`,
     # `ParquetMetaCache`, `FastParquetIO`, `ParquetScratchPool`, partition pruning,
     # and optional parallel execution under `-Dexecution_context`.
+    #
+    # ```
+    # ds = Arrow::Dataset::ParquetDataset.from_prefix(store, "warehouse/sales")
+    # plan = ds.plan_scan(columns: ["id", "amount"], predicates: [Arrow::Predicate.gt("amount", 100.0)])
+    # batches = plan.read_batches(pool: pool)
+    # batches.each(&.release)
+    # ```
     class ParquetDataset
       include Table
 

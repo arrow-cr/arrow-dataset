@@ -224,6 +224,16 @@ module Arrow
     end
 
     # Write-side Parquet helpers shared across lakehouse table formats.
+    #
+    # ```
+    # written_bytes, stats = Arrow::Dataset::ParquetIO.write_batches_with_stats(
+    #   store,
+    #   "warehouse/part-0.parquet",
+    #   schema,
+    #   [batch],
+    #   pool: pool,
+    # )
+    # ```
     module ParquetIO
       extend self
 
@@ -265,6 +275,12 @@ module Arrow
     end
 
     # Object-store path normalization and Hive partition prefix utilities.
+    #
+    # ```
+    # prefix = Arrow::Dataset::StorePaths.hive_partition_prefix({"region" => "us", "tier" => nil} of String => String?)
+    # path = Arrow::Dataset::StorePaths.join("warehouse/orders", prefix, "part-0.parquet")
+    # full = Arrow::Dataset::StorePaths.resolve("warehouse/orders", "part-0.parquet")
+    # ```
     module StorePaths
       extend self
 

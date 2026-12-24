@@ -3,6 +3,14 @@ module Arrow
     # Marker module mixed into optimistic-concurrency conflict exceptions across
     # lakehouse table formats (`arrow-delta`, `arrow-iceberg`, `arrow-ducklake`)
     # so callers can uniformly `rescue Arrow::Dataset::ConflictError`.
+    #
+    # ```
+    # begin
+    #   # commit against Delta, Iceberg, or DuckLake
+    # rescue ex : Arrow::Dataset::ConflictError
+    #   # handle concurrent modification conflict uniformly
+    # end
+    # ```
     module ConflictError
     end
 
@@ -17,6 +25,13 @@ module Arrow
     end
 
     # Shared Optimistic Concurrency Control (OCC) retry loop for lakehouse commits.
+    #
+    # ```
+    # version = Arrow::Dataset::OCC.retry(max_retries: 5, base_delay: 2.milliseconds) do |attempt|
+    #   # reload metadata when attempt > 0 and attempt atomic commit
+    #   attempt.to_i64
+    # end
+    # ```
     module OCC
       # Executes the block up to `max_retries + 1` times, yielding the 0-based
       # `attempt` index. Rescues any exception including `Arrow::Dataset::ConflictError`

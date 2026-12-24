@@ -12,6 +12,20 @@ module Arrow
     # Shared Parquet positional delete loading, range lookup, and row filtering
     # supporting both multi-file delete maps (`file_path`, `pos` — Iceberg) and
     # single-file position lists (`pos` / `row_id` — DuckLake).
+    #
+    # ```
+    # bytes, count = Arrow::Dataset::PositionalDeletes.write_parquet_delete_file(
+    #   store,
+    #   "deletes/pos-0.parquet",
+    #   {"data/part-0.parquet" => [0_i64, 4_i64]},
+    #   pool: pool,
+    # )
+    # deletes = Arrow::Dataset::PositionalDeletes.load_parquet_delete_files(
+    #   store,
+    #   [{"deletes/pos-0.parquet", bytes}],
+    #   pool: pool,
+    # )
+    # ```
     module PositionalDeletes
       extend self
 

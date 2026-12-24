@@ -16,6 +16,29 @@ require "./arrow/dataset/positional_deletes"
 require "./arrow/dataset/parquet_scan"
 
 module Arrow
+  # Shared Arrow dataset interfaces, lakehouse contracts, and multi-file
+  # Parquet scan engine used across `arrow-delta`, `arrow-iceberg`,
+  # `arrow-ducklake`, and standalone `FileDataset` / `ParquetDataset` tables.
+  #
+  # ```
+  # require "arrow-dataset"
+  #
+  # pool = Arrow::MemoryPool.new
+  # store = ObjectStore::MemoryObjectStore.new
+  # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+  # batch = Arrow::RecordBatch.new(schema, [
+  #   Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+  # ] of Arrow::ColumnArray)
+  # begin
+  #   Arrow::Dataset::ParquetIO.write_batches(store, "data/part-0.parquet", schema, [batch], pool: pool)
+  # ensure
+  #   batch.release
+  # end
+  #
+  # ds = Arrow::Dataset::ParquetDataset.from_prefix(store, "data")
+  # results = ds.read_batches(columns: ["id"], pool: pool)
+  # results.each(&.release)
+  # ```
   module Dataset
     VERSION = "0.1.0"
   end
