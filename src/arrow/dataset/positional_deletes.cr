@@ -42,12 +42,15 @@ module Arrow
 
       # Reads Parquet positional delete files containing `file_path` (`Utf8View`)
       # and `pos` (`Int64`) columns and returns sorted, deduplicated deleted row
-      # positions keyed by `file_path`.
+      # positions keyed by `file_path`. Encrypted files take the keys in `decryptions`, by
+      # path, or else `decryption`.
       def load_parquet_delete_files(
         store : ::ObjectStore,
         delete_paths : Array({String, Int64}),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         meta_cache : ParquetMetaCache? = nil,
+        decryption : Arrow::Parquet::Decryption? = nil,
+        decryptions : Hash(String, Arrow::Parquet::Decryption)? = nil,
       ) : Hash(String, Array(Int64))
         deleted = Hash(String, Array(Int64)).new
         return deleted if delete_paths.empty?
@@ -56,29 +59,34 @@ module Arrow
 
         ParquetScratchPool.with_scratch do |sc|
           delete_paths.each do |(full_path, expected_size)|
-            raw, loaded = FastParquetIO.try_read_whole_file(store, full_path, expected_size, sc, narrow_projection: false)
-            io : IO = loaded ? IO::Memory.new(raw, writable: false) : store.open_read_io(full_path)
+            io, loaded = open_delete_file(store, full_path, expected_size, sc)
             begin
-              meta, file_schema = ParquetScanHelpers.load_metadata_from_io(io, full_path, expected_size, meta_cache)
+              meta, file_schema = ParquetScanHelpers.load_metadata_from_io(io, full_path, expected_size, meta_cache, decryption: decryptions.try(&.[full_path]?) || decryption)
               fp_idx = file_schema.index_of?("file_path")
               pos_idx = file_schema.index_of?("pos")
-              next unless fp_idx && pos_idx
+              unless fp_idx && pos_idx && file_schema[fp_idx].data_type.kind.utf8_view? && file_schema[pos_idx].data_type.kind.int64?
+                raise Arrow::SchemaError.new("Positional delete file #{full_path.inspect} needs a string file_path and an Int64 pos column")
+              end
 
               fp_field = file_schema[fp_idx]
               pos_field = file_schema[pos_idx]
 
               meta.row_groups.each do |rg|
-                nrows = rg.num_rows.to_i32
-                next if nrows <= 0
+                next if rg.num_rows == 0
 
                 fp_col_arr : Arrow::ColumnArray? = nil
                 pos_col_arr : Arrow::ColumnArray? = nil
                 begin
-                  fp_col_arr = Arrow::Parquet::Reader.read_column_chunk(io, rg.columns[fp_idx], fp_field, pool, sc.reader)
-                  pos_col_arr = Arrow::Parquet::Reader.read_column_chunk(io, rg.columns[pos_idx], pos_field, pool, sc.reader)
+                  fp_col_arr = Arrow::Parquet::Reader.read_column_chunk(io, rg.column?(fp_idx).not_nil!, fp_field, pool, sc.reader)
+                  pos_col_arr = Arrow::Parquet::Reader.read_column_chunk(io, rg.column?(pos_idx).not_nil!, pos_field, pool, sc.reader)
 
                   fp_col = fp_col_arr.as(Arrow::Utf8ViewArray)
                   pos_col = pos_col_arr.as(Arrow::Int64Array)
+                  # Damaged files may have fewer rows than they say.
+                  nrows = pos_col.length
+                  if fp_col.length != nrows || nrows != rg.num_rows
+                    raise Arrow::Error.new("Positional delete file #{full_path.inspect} has #{fp_col.length} and #{nrows} values in #{rg.num_rows} rows")
+                  end
 
                   fp_has_nulls = !fp_col.validity.nil? && fp_col.null_count > 0
                   pos_has_nulls = !pos_col.validity.nil? && pos_col.null_count > 0
@@ -155,14 +163,28 @@ module Arrow
         deleted
       end
 
+      # Returns the contents and whether they are all in memory, or raises
+      # `MissingFileError`.
+      private def open_delete_file(store : ::ObjectStore, path : String, size : Int64, scratch : ScanScratch) : {IO, Bool}
+        raw, loaded = FastParquetIO.try_read_whole_file(store, path, size, scratch, narrow_projection: false)
+        io : IO = loaded ? IO::Memory.new(raw, writable: false) : store.open_read_io(path)
+        {io, loaded}
+      rescue ex : ::ObjectStore::NotFoundError
+        raise MissingFileError.new("Delete file #{path.inspect} does not exist", cause: ex)
+      end
+
       # Reads one or more per-file Parquet positional delete files (containing a
       # `pos` or `row_id` `Int64` column) and returns sorted, deduplicated row
-      # positions, or `nil` when empty. Missing files are skipped gracefully.
+      # positions, or `nil` when empty. Raises `MissingFileError` for a missing
+      # file, as rows it lists would otherwise come back. Encrypted files take the keys in
+      # `decryptions`, by path, or else `decryption`.
       def load_single_file_positions(
         store : ::ObjectStore,
         delete_paths : Array({String, Int64}),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         meta_cache : ParquetMetaCache? = nil,
+        decryption : Arrow::Parquet::Decryption? = nil,
+        decryptions : Hash(String, Arrow::Parquet::Decryption)? = nil,
       ) : Array(Int64)?
         return nil if delete_paths.empty?
 
@@ -172,37 +194,24 @@ module Arrow
 
         ParquetScratchPool.with_scratch do |sc|
           delete_paths.each do |(full_path, expected_size)|
-            raw : Bytes
-            loaded : Bool
+            io, loaded = open_delete_file(store, full_path, expected_size, sc)
             begin
-              raw, loaded = FastParquetIO.try_read_whole_file(store, full_path, expected_size, sc, narrow_projection: false)
-            rescue ::ObjectStore::NotFoundError
-              next
-            end
-
-            io : IO = if loaded
-              IO::Memory.new(raw, writable: false)
-            else
-              begin
-                store.open_read_io(full_path)
-              rescue ::ObjectStore::NotFoundError
-                next
-              end
-            end
-
-            begin
-              meta, file_schema = ParquetScanHelpers.load_metadata_from_io(io, full_path, expected_size, meta_cache)
+              meta, file_schema = ParquetScanHelpers.load_metadata_from_io(io, full_path, expected_size, meta_cache, decryption: decryptions.try(&.[full_path]?) || decryption)
               pos_idx = file_schema.index_of?("pos") || file_schema.index_of?("row_id")
-              next unless pos_idx
+              unless pos_idx && file_schema[pos_idx].data_type.kind.int64?
+                raise Arrow::SchemaError.new("Positional delete file #{full_path.inspect} has no Int64 pos or row_id column")
+              end
               pos_field = file_schema[pos_idx]
 
               meta.row_groups.each do |rg|
-                nrows = rg.num_rows.to_i32
-                next if nrows <= 0
+                next if rg.num_rows == 0
 
-                col_arr = Arrow::Parquet::Reader.read_column_chunk(io, rg.columns[pos_idx], pos_field, pool, sc.reader)
+                col_arr = Arrow::Parquet::Reader.read_column_chunk(io, rg.column?(pos_idx).not_nil!, pos_field, pool, sc.reader)
                 begin
-                  next unless col_arr.is_a?(Arrow::Int64Array)
+                  raise Arrow::SchemaError.new("Expected Int64 positions, got #{col_arr.data_type}") unless col_arr.is_a?(Arrow::Int64Array)
+                  # Damaged files may have fewer rows than they say.
+                  nrows = col_arr.length
+                  raise Arrow::Error.new("Positional delete file #{full_path.inspect} has #{nrows} values in #{rg.num_rows} rows") if nrows != rg.num_rows
                   arr = (positions ||= Array(Int64).new(nrows))
                   has_nulls = !col_arr.validity.nil? && col_arr.null_count > 0
                   ptr = col_arr.values_ptr
@@ -247,10 +256,12 @@ module Arrow
         delete_paths : Array(String),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         meta_cache : ParquetMetaCache? = nil,
+        decryption : Arrow::Parquet::Decryption? = nil,
+        decryptions : Hash(String, Arrow::Parquet::Decryption)? = nil,
       ) : Array(Int64)?
         return nil if delete_paths.empty?
         pairs = delete_paths.map { |p| {p, 0_i64} }
-        load_single_file_positions(store, pairs, pool: pool, meta_cache: meta_cache)
+        load_single_file_positions(store, pairs, pool: pool, meta_cache: meta_cache, decryption: decryption, decryptions: decryptions)
       end
 
       # Writes a standard 2-column `(file_path : Utf8View, pos : Int64)` Parquet
@@ -394,6 +405,8 @@ module Arrow
       #   `SelectionVector` or materialized columns via `Arrow::Kernels.take`),
       #   cleanly releasing the original `batch`.
       #
+      # Raises `Arrow::Error` if `sorted_deletes` is not sorted, or has duplicates.
+      #
       # ```
       # filtered = Arrow::Dataset::PositionalDeletes.apply(
       #   batch,
@@ -428,16 +441,18 @@ module Arrow
         dptr = sorted_deletes.not_nil!.to_unsafe
 
         # Fast branchless run-fill directly into a pool-allocated AlignedBuffer.
-        buf = Arrow::AlignedBuffer.allocate(surviving.to_i64 * sizeof(UInt32).to_i64, pool: pool, zero: false)
+        buf : Arrow::AlignedBuffer? = nil
         sel : Arrow::SelectionVector? = nil
         cols : Array(Arrow::ColumnArray)? = nil
         begin
+          buf = Arrow::AlignedBuffer.allocate(surviving.to_i64 * sizeof(UInt32).to_i64, pool: pool, zero: false)
           out_ptr = buf.data_ptr.as(Pointer(UInt32))
           out_i = 0
           cursor = 0
           di = start_idx
           while di < end_idx
             del_local = (dptr[di] - rg_start_row).to_i32
+            raise Arrow::Error.new("Positions of deleted rows are not in ascending order, or not unique") if del_local < cursor
             while cursor < del_local
               out_ptr[out_i] = cursor.to_u32
               out_i += 1
@@ -460,7 +475,7 @@ module Arrow
                      mat_cols = Array(Arrow::ColumnArray).new(batch.column_count)
                      cols = mat_cols
                      batch.columns.each do |col|
-                       mat_cols << Arrow::Kernels.take(col, sel, pool)
+                       mat_cols << Arrow::Parquet::Gather.take(col, sel, pool)
                      end
                      Arrow::RecordBatch.new(batch.schema, mat_cols, out_i)
                    else
@@ -471,7 +486,7 @@ module Arrow
           result
         rescue ex
           cols.try(&.each(&.release))
-          buf.release unless sel
+          buf.try(&.release) unless sel
           batch.release
           raise ex
         ensure

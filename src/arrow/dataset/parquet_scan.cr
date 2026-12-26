@@ -16,6 +16,10 @@ module Arrow
     # )
     # ```
     struct ParquetFileTask
+      # What `#column_mapping` calls a column that is not to be read from the file even if
+      # that has one of its name.
+      NOT_IN_FILE = "\0"
+
       # Object-store path to the Parquet data file.
       getter path : String
 
@@ -37,6 +41,20 @@ module Arrow
       # Optional per-file positional delete Parquet files as `{path, size}` pairs loaded lazily at scan time.
       getter delete_file_paths : Array({String, Int64})?
 
+      # Optional `FileVersion#tag`, for files that may be replaced. A scan then looks up
+      # the current version of the file first, instead of trusting `#size` and caches.
+      # Empty if the store has no such tags.
+      getter version : String?
+
+      # Optional way to find the columns of this file, instead of that of the scan.
+      getter mapping : SchemaMapping?
+
+      # Optional keys of this file, and of its delete files that are not in `#delete_decryptions`.
+      getter decryption : Arrow::Parquet::Decryption?
+
+      # Optional keys of the files in `#delete_file_paths`, by path.
+      getter delete_decryptions : Hash(String, Arrow::Parquet::Decryption)?
+
       # Creates a `ParquetFileTask` describing a single Parquet file to scan.
       def initialize(
         @path : String,
@@ -46,6 +64,10 @@ module Arrow
         @deleted_positions : Array(Int64)? = nil,
         @column_mapping : Hash(String, String)? = nil,
         @delete_file_paths : Array({String, Int64})? = nil,
+        @version : String? = nil,
+        @mapping : SchemaMapping? = nil,
+        @decryption : Arrow::Parquet::Decryption? = nil,
+        @delete_decryptions : Hash(String, Arrow::Parquet::Decryption)? = nil,
       )
       end
     end
@@ -106,6 +128,16 @@ module Arrow
       # Merged sorted deleted row positions applicable to this file, if any.
       getter file_deletes : Array(Int64)?
 
+      # Columns of the file when `#status` is `Status::Ready`.
+      getter tree : Arrow::Parquet::SchemaTree?
+
+      # Predicates in terms of the columns of the file.
+      getter predicates : Array(Arrow::Predicate)
+
+      # :nodoc:
+      # Where each column of the output comes from, unless the file is empty.
+      getter sources : Array(FieldSource)
+
       # Total row count to synthesize when `#status` is `Status::SynthesizeOnly`.
       getter synthesized_rows : Int64
 
@@ -119,7 +151,42 @@ module Arrow
         @rgs : Array({Arrow::Parquet::RowGroupMeta, Int64})? = nil,
         @file_deletes : Array(Int64)? = nil,
         @synthesized_rows : Int64 = 0_i64,
+        @tree : Arrow::Parquet::SchemaTree? = nil,
+        @predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
+        @sources : Array(FieldSource) = [] of FieldSource,
       )
+      end
+
+      # Returns which rows of row group `rg`, which starts at row `start` of the file,
+      # to read, as positions in the row group. This leaves out pages that cannot match
+      # the predicates, and rows that are deleted. Returns `nil` to read all rows, some
+      # of which may still be deleted.
+      def rows_to_read(io : IO, rg : Arrow::Parquet::RowGroupMeta, start : Int64) : Slice(UInt32)?
+        deleted = PositionalDeletes.deleted_range_for_row_group(@file_deletes, start, rg.num_rows)
+        return Slice(UInt32).empty if deleted && (deleted[1] - deleted[0]).to_i64 >= rg.num_rows
+        file_schema = @file_schema
+        return nil if file_schema.nil? || @predicates.empty?
+        ranges = Arrow::Parquet::RowGroupPruner.row_ranges(io, rg, file_schema, @predicates) || return nil
+        rows = Arrow::Parquet::Reader.rows_in(ranges)
+        if deleted && (positions = @file_deletes)
+          rows = without(rows, positions[deleted[0]...deleted[1]], start)
+        end
+        rows
+      end
+
+      # Removes the deleted `positions` from `rows`, both being in ascending order.
+      private def without(rows : Slice(UInt32), positions : Array(Int64), start : Int64) : Slice(UInt32)
+        kept = 0
+        at = 0
+        rows.each do |row|
+          while at < positions.size && positions[at] - start < row
+            at += 1
+          end
+          next if at < positions.size && positions[at] - start == row
+          rows[kept] = row
+          kept += 1
+        end
+        rows[0, kept]
       end
 
       # Closes `#io` if it is present and owned by this scan (`#owned_io?` is `true`).
@@ -145,6 +212,9 @@ module Arrow
     module ParquetScanHelpers
       extend self
 
+      # Most rows that a batch made up without reading a file has.
+      MAX_SYNTHESIZED_ROWS = 1_i64 << 20
+
       # Opens a `ParquetFileTask`, resolves positional deletes, applies the
       # zero-I/O metadata-cache fast path when no projected columns reside in the
       # file, maps output columns to physical file columns, rewrites predicates,
@@ -165,28 +235,37 @@ module Arrow
         bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
         case_insensitive : Bool = false,
+        table_schema : Arrow::Schema? = nil,
+        whole_file_bytes : Int64 = FastParquetIO::MAX_WHOLE_FILE_BYTES,
+        mapping : SchemaMapping? = nil,
       ) : PreparedFileScan
+        mapping = task.mapping || mapping || SchemaMapping.by_name
         file_deletes = resolve_task_deletes(store, task, pool, meta_cache)
+        size = task.size
+        if task.version
+          current = FileVersion.of(store, task.path)
+          size, version = current.size, current.tag
+          # Without a tag there is no telling whether what caches have is still right.
+          meta_cache = bloom_cache = nil unless version
+        end
 
         # Zero-I/O fast path when metadata is cached, no projected column lives in
         # the Parquet file, and no row-group predicates need evaluation.
-        if predicates.empty? && (cache = meta_cache) && (cached = cache.get(task.path, task.size))
-          _, any_present = build_out_to_file_map(
-            out_schema,
-            cached.schema,
-            column_mapping: task.column_mapping,
-            case_insensitive: case_insensitive,
-          )
-          unless any_present
+        if predicates.empty? && (cache = meta_cache) && (cached = cached_metadata(cache, task.path, size, version, task.decryption))
+          tree = cached.metadata.tree
+          finder = FieldSource::Finder.new(mapping, tree, task.column_mapping, case_insensitive)
+          sources = FieldSource.all(out_schema, tree, finder)
+          if sources.all?(&.node.nil?)
             return PreparedFileScan.new(
               status: PreparedFileScan::Status::SynthesizeOnly,
               file_deletes: file_deletes,
               synthesized_rows: task.row_count || cached.metadata.num_rows,
+              sources: sources,
             )
           end
         end
 
-        raw, loaded = FastParquetIO.try_read_whole_file(store, task.path, task.size, scratch, narrow_projection)
+        raw, loaded = FastParquetIO.try_read_whole_file(store, task.path, size, scratch, narrow_projection, whole_file_bytes)
         owned_io = !loaded
         io : IO = if loaded
           metrics.try(&.record_bytes_read(raw.size))
@@ -196,26 +275,18 @@ module Arrow
         end
 
         begin
-          meta, file_schema = load_metadata_from_io(io, task.path, task.size, meta_cache)
-          out_map, any_present = build_out_to_file_map(
-            out_schema,
-            file_schema,
-            column_mapping: task.column_mapping,
-            case_insensitive: case_insensitive,
-          )
-          file_preds = rewrite_predicates(
-            predicates,
-            file_schema,
-            column_mapping: task.column_mapping,
-            case_insensitive: case_insensitive,
-          )
+          meta, file_schema = load_metadata_from_io(io, task.path, size, meta_cache, version, task.decryption)
+          finder = FieldSource::Finder.new(mapping, meta.tree, task.column_mapping, case_insensitive)
+          sources = FieldSource.all(out_schema, meta.tree, finder)
+          file_preds = file_predicates(predicates, table_schema || out_schema, file_schema, meta.tree, finder)
 
-          if !any_present && file_preds.empty?
+          if sources.all?(&.node.nil?) && file_preds.empty?
             io.close if owned_io
             return PreparedFileScan.new(
               status: PreparedFileScan::Status::SynthesizeOnly,
               file_deletes: file_deletes,
               synthesized_rows: task.row_count || meta.num_rows,
+              sources: sources,
             )
           end
 
@@ -226,7 +297,7 @@ module Arrow
             file_preds,
             metrics: metrics,
             bloom_cache: bloom_cache,
-            cache_key: task.path,
+            cache_key: version ? "#{task.path}##{version}" : task.path,
           )
           if rgs.empty?
             io.close if owned_io
@@ -239,9 +310,12 @@ module Arrow
             io: io,
             owned_io: owned_io,
             file_schema: file_schema,
-            out_map: out_map,
+            out_map: sources.map(&.index),
             rgs: rgs,
             file_deletes: file_deletes,
+            tree: meta.tree,
+            predicates: file_preds,
+            sources: sources,
           )
         rescue ex
           io.close if owned_io
@@ -250,26 +324,43 @@ module Arrow
       end
 
       # Reads Parquet footer metadata and derives its `Arrow::Schema` from `io`,
-      # consulting and populating `meta_cache` keyed by `{full_path, expected_size}`
-      # when provided.
+      # consulting and populating `meta_cache` when provided. An `expected_size` that is
+      # not positive is unknown, so that nothing is cached. An encrypted file takes a
+      # `decryption`, and is read again if a cached footer was decrypted with another one.
       def load_metadata_from_io(
         io : IO,
         full_path : String,
         expected_size : Int64,
         meta_cache : ParquetMetaCache? = nil,
+        version : String? = nil,
+        decryption : Arrow::Parquet::Decryption? = nil,
       ) : {Arrow::Parquet::FileMetaData, Arrow::Schema}
-        if cache = meta_cache
-          if cached = cache.get(full_path, expected_size)
+        if (cache = meta_cache) && expected_size > 0
+          if cached = cached_metadata(cache, full_path, expected_size, version, decryption)
             return {cached.metadata, cached.schema}
           end
-          meta = Arrow::Parquet::Reader.read_metadata(io)
+          meta = Arrow::Parquet::Reader.read_metadata(io, decryption)
           entry = CachedParquetMeta.new(meta, meta.to_arrow_schema)
-          cache.put(full_path, expected_size, entry)
+          cache.put(full_path, expected_size, entry, version)
           {entry.metadata, entry.schema}
         else
-          meta = Arrow::Parquet::Reader.read_metadata(io)
+          meta = Arrow::Parquet::Reader.read_metadata(io, decryption)
           {meta, meta.to_arrow_schema}
         end
+      end
+
+      # Returns what `cache` has for a file, unless that was decrypted with other keys, as
+      # those of the caller may not permit as much, or permit more.
+      def cached_metadata(
+        cache : ParquetMetaCache,
+        path : String,
+        size : Int64,
+        version : String?,
+        decryption : Arrow::Parquet::Decryption?,
+      ) : CachedParquetMeta?
+        cached = cache.get(path, size, version) || return nil
+        known = cached.metadata.decryption
+        cached if known.nil? ? decryption.nil? : known.same?(decryption)
       end
 
       # Maps each field index in `out_schema` to its 0-based column index in
@@ -288,13 +379,10 @@ module Arrow
         lower_lookup : Hash(String, Int32)? = nil
 
         fields.each do |rf|
-          fi : Int32? = nil
-          if cm = column_mapping
-            if mapped = cm[rf.name]?
-              fi = file_schema.index_of?(mapped)
-            end
-          end
-          fi ||= file_schema.index_of?(rf.name)
+          # A mapped column is only ever looked up by its file name: a file column that
+          # happens to carry the table name holds some other column's data.
+          file_name = column_mapping.try(&.[rf.name]?) || rf.name
+          fi = file_schema.index_of?(file_name)
 
           if fi.nil? && case_insensitive
             lower_lookup ||= begin
@@ -302,12 +390,7 @@ module Arrow
               file_schema.fields.each_with_index { |ff, idx| h[ff.name.downcase] ||= idx }
               h
             end
-            if cm = column_mapping
-              if mapped = cm[rf.name]?
-                fi = lower_lookup[mapped.downcase]?
-              end
-            end
-            fi ||= lower_lookup[rf.name.downcase]?
+            fi = lower_lookup[file_name.downcase]?
           end
 
           if idx = fi
@@ -319,6 +402,71 @@ module Arrow
         end
 
         {map, any_present}
+      end
+
+      # Returns the predicates in terms of the columns of the file, or of the fields of its
+      # structs. This leaves out those about columns that it does not have, and those whose
+      # values, given in the table's type, cannot be compared with the statistics of a file
+      # that stores another type.
+      private def file_predicates(
+        predicates : Array(Arrow::Predicate),
+        table_schema : Arrow::Schema,
+        file_schema : Arrow::Schema,
+        tree : Arrow::Parquet::SchemaTree,
+        finder : FieldSource::Finder,
+      ) : Array(Arrow::Predicate)
+        return predicates if predicates.empty?
+        names = {} of String => String
+        unusable = Set(String).new
+        FieldSource.indices(table_schema, tree, finder).each_with_index do |index, i|
+          field = table_schema[i]
+          stored = file_schema[index] if index >= 0
+          if stored && file_schema.index_of?(stored.name) == index && comparable?(stored.data_type, field.data_type)
+            names[field.name] = stored.name
+          else
+            unusable << field.name
+          end
+        end
+        Arrow::Predicate.collect_columns(predicates).each do |name|
+          next if table_schema.index_of?(name) || !name.includes?('.')
+          if stored = stored_name(name, table_schema, file_schema, tree, finder)
+            names[name] = stored
+          else
+            unusable << name
+          end
+        end
+        usable = unusable.empty? ? predicates : predicates.reject(&.referenced_columns.intersects?(unusable))
+        return usable if names.all? { |name, stored| name == stored }
+        usable.map { |predicate| rewrite_predicate(predicate) { |name| names[name]? || name } }
+      end
+
+      # Returns what the file calls a field of the table's structs, or `nil` if it does not
+      # have it or its values cannot be compared.
+      private def stored_name(
+        name : String,
+        table_schema : Arrow::Schema,
+        file_schema : Arrow::Schema,
+        tree : Arrow::Parquet::SchemaTree,
+        finder : FieldSource::Finder,
+      ) : String?
+        path = Arrow::Predicate::ColumnPath.find?(name, table_schema) || return nil
+        fields, nodes = table_schema.fields, tree.fields
+        node : Arrow::Parquet::SchemaNode? = nil
+        path.names.each_with_index do |part, depth|
+          # The fields of a Variant are for its reader, and may be stored in other ways.
+          return nil if node && (!node.struct? || node.variant?)
+          field = fields.find(&.name.== part) || return nil
+          node = nodes[finder.find(field, nodes, depth == 0) || return nil]
+          fields, nodes = field.data_type.child_fields || [] of Arrow::Field, node.children
+        end
+        return nil unless node && node.leaf? && comparable?(node.data_type, path.data_type)
+        stored = node.path.join('.')
+        found = Arrow::Predicate::ColumnPath.find?(stored, file_schema)
+        stored if found && found.names == node.path
+      end
+
+      private def comparable?(from : Arrow::DataType, to : Arrow::DataType) : Bool
+        ColumnAdapter.same_representation?(from, to) || (from.integer? && to.integer?) || (from.float? && to.float?)
       end
 
       # Rewrites predicate column references to physical column names in `file_schema`
@@ -338,46 +486,27 @@ module Arrow
           file_schema.fields.each { |ff| lower_names[ff.name.downcase] ||= ff.name }
         end
 
-        predicates.map { |p| rewrite_predicate(p, file_schema, column_mapping, lower_names) }
+        predicates.map do |predicate|
+          rewrite_predicate(predicate) { |name| resolve_file_col_name(name, file_schema, column_mapping, lower_names) }
+        end
       end
 
-      private def rewrite_predicate(
-        pred : Arrow::Predicate,
-        file_schema : Arrow::Schema,
-        column_mapping : Hash(String, String)?,
-        lower_names : Hash(String, String)?,
-      ) : Arrow::Predicate
+      private def rewrite_predicate(pred : Arrow::Predicate, &rename : String -> String) : Arrow::Predicate
         case pred.kind
         when .compare?, .in_list?, .is_null?, .is_not_null?
-          resolved = resolve_file_col_name(pred.column, file_schema, column_mapping, lower_names)
+          resolved = rename.call(pred.column)
           return pred if resolved == pred.column
-          Arrow::Predicate.new(
-            pred.kind,
-            column: resolved,
-            op: pred.op,
-            value: pred.value,
-            values: pred.values,
-            negated: pred.negated?,
-          )
-        when .and?
-          l = pred.left
-          r = pred.right
-          return pred unless l && r
-          nl = rewrite_predicate(l, file_schema, column_mapping, lower_names)
-          nr = rewrite_predicate(r, file_schema, column_mapping, lower_names)
-          (nl.same?(l) && nr.same?(r)) ? pred : Arrow::Predicate.and(nl, nr)
-        when .or?
-          l = pred.left
-          r = pred.right
-          return pred unless l && r
-          nl = rewrite_predicate(l, file_schema, column_mapping, lower_names)
-          nr = rewrite_predicate(r, file_schema, column_mapping, lower_names)
-          (nl.same?(l) && nr.same?(r)) ? pred : Arrow::Predicate.or(nl, nr)
+          Arrow::Predicate.new(pred.kind, column: resolved, op: pred.op, value: pred.value, values: pred.values, negated: pred.negated?)
+        when .and?, .or?
+          left, right = pred.left, pred.right
+          return pred unless left && right
+          new_left, new_right = rewrite_predicate(left, &rename), rewrite_predicate(right, &rename)
+          return pred if new_left.same?(left) && new_right.same?(right)
+          pred.kind.and? ? Arrow::Predicate.and(new_left, new_right) : Arrow::Predicate.or(new_left, new_right)
         when .not?
-          inner = pred.left
-          return pred unless inner
-          ni = rewrite_predicate(inner, file_schema, column_mapping, lower_names)
-          ni.same?(inner) ? pred : Arrow::Predicate.not(ni)
+          inner = pred.left || return pred
+          renamed = rewrite_predicate(inner, &rename)
+          renamed.same?(inner) ? pred : Arrow::Predicate.not(renamed)
         else
           pred
         end
@@ -427,13 +556,11 @@ module Arrow
           if predicates.empty?
             active << {rg, row_offset}
           else
-            is_pruned, via_bloom = Arrow::Parquet::RowGroupPruner.prune_row_group(rg, file_schema, predicates) do |col_idx|
+            is_pruned, via_bloom = Arrow::Parquet::RowGroupPruner.prune_leaves(rg, file_schema, predicates) do |chunk, leaf|
               if cache = bloom_cache
-                cache.fetch(cache_key, rg_idx, col_idx) do
-                  Arrow::Parquet::Reader.read_bloom_filter(io, rg.columns[col_idx])
-                end
+                cache.fetch(cache_key, rg_idx, leaf) { Arrow::Parquet::Reader.read_bloom_filter(io, chunk) }
               else
-                Arrow::Parquet::Reader.read_bloom_filter(io, rg.columns[col_idx])
+                Arrow::Parquet::Reader.read_bloom_filter(io, chunk)
               end
             end
             if is_pruned
@@ -457,68 +584,7 @@ module Arrow
         length : Int32,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Arrow::ColumnArray
-        case dt.kind
-        when .null?
-          Arrow::NullColumnArray.new(length)
-        when .boolean?
-          vals = Arrow::ValidityBitmap.new_filled(length, false, pool: pool)
-          begin
-            valid = Arrow::ValidityBitmap.new_filled(length, false, pool: pool)
-            Arrow::BooleanArray.new(vals, valid, length)
-          rescue ex
-            vals.release
-            raise ex
-          end
-        when .int8?
-          alloc_null_primitive(Int8, dt, length, pool)
-        when .int16?
-          alloc_null_primitive(Int16, dt, length, pool)
-        when .int32?, .date32?
-          alloc_null_primitive(Int32, dt, length, pool)
-        when .int64?, .timestamp?, .duration?
-          alloc_null_primitive(Int64, dt, length, pool)
-        when .uint8?
-          alloc_null_primitive(UInt8, dt, length, pool)
-        when .uint16?
-          alloc_null_primitive(UInt16, dt, length, pool)
-        when .uint32?
-          alloc_null_primitive(UInt32, dt, length, pool)
-        when .uint64?
-          alloc_null_primitive(UInt64, dt, length, pool)
-        when .float32?
-          alloc_null_primitive(Float32, dt, length, pool)
-        when .float64?
-          alloc_null_primitive(Float64, dt, length, pool)
-        when .decimal128?
-          buf = Arrow::AlignedBuffer.allocate(length.to_i64 * Arrow::Decimal128Array::BYTE_WIDTH.to_i64, pool: pool, zero: true)
-          begin
-            vb = Arrow::ValidityBitmap.new_filled(length, false, pool: pool)
-            Arrow::Decimal128Array.new(buf, length, vb, dt)
-          rescue ex
-            buf.release
-            raise ex
-          end
-        when .utf8_view?
-          views = Arrow::AlignedBuffer.allocate(length.to_i64 * sizeof(Arrow::StringView).to_i64, pool: pool, zero: true)
-          begin
-            vb = Arrow::ValidityBitmap.new_filled(length, false, pool: pool)
-            Arrow::Utf8ViewArray.new(views, [] of Arrow::AlignedBuffer, length, vb)
-          rescue ex
-            views.release
-            raise ex
-          end
-        when .binary_view?
-          views = Arrow::AlignedBuffer.allocate(length.to_i64 * sizeof(Arrow::StringView).to_i64, pool: pool, zero: true)
-          begin
-            vb = Arrow::ValidityBitmap.new_filled(length, false, pool: pool)
-            Arrow::BinaryViewArray.new(views, [] of Arrow::AlignedBuffer, length, vb)
-          rescue ex
-            views.release
-            raise ex
-          end
-        else
-          raise Arrow::UnsupportedError.new("Cannot synthesize null column for type #{dt}")
-        end
+        ColumnAdapter.nulls(dt, length, pool)
       end
 
       # Synthesizes a `RecordBatch` of `row_count` rows matching `schema`, filling
@@ -528,26 +594,52 @@ module Arrow
         row_count : Int32,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         partition_values : Hash(String, String?)? = nil,
+        sources : Array(FieldSource)? = nil,
       ) : Arrow::RecordBatch
-        cols = Array(Arrow::ColumnArray).new(schema.size)
-        begin
-          schema.fields.each do |field|
-            if (pv = partition_values) && pv.has_key?(field.name)
-              cols << build_partition_column(field, pv[field.name], row_count, pool)
-            else
-              cols << null_array(field.data_type, row_count, pool)
-            end
+        Arrow::Handles.collect do |handles|
+          cols = schema.fields.map_with_index do |field, i|
+            handles.add(absent_column(field, row_count, pool, partition_values, sources.try(&.[i]))).as(Arrow::ColumnArray)
           end
           Arrow::RecordBatch.new(schema, cols, row_count, nil)
-        rescue ex
-          cols.each(&.release)
-          raise ex
         end
+      end
+
+      # Returns the values of a column that a file does not have: those of the partition,
+      # or its default, or nulls.
+      private def absent_column(
+        field : Arrow::Field,
+        length : Int32,
+        pool : Arrow::MemoryPool,
+        partition_values : Hash(String, String?)?,
+        source : FieldSource?,
+      ) : Arrow::ColumnArray
+        if partition_values && partition_values.has_key?(field.name)
+          build_partition_column(field, partition_values[field.name], length, pool)
+        elsif source
+          source.synthesize(length, pool)
+        else
+          null_array(field.data_type, length, pool)
+        end
+      end
+
+      # Returns `values` with `nil` for each value that `build_partition_column`
+      # reads as NULL, so that pruning sees the same values as the scan.
+      #
+      # :nodoc:
+      def typed_partition_nulls(values : Hash(String, String?), schema : Arrow::Schema) : Hash(String, String?)
+        return values unless values.any? { |_, raw| raw && (raw.empty? || raw == StorePaths::HIVE_DEFAULT_PARTITION) }
+        values.map do |name, raw|
+          field = schema.fields.find(&.name.== name)
+          null = raw && field && (raw.empty? || raw == StorePaths::HIVE_DEFAULT_PARTITION) &&
+                 Arrow::Predicate.parse_partition_value(raw, field.data_type).nil?
+          {name, null ? nil : raw}
+        end.to_h
       end
 
       # Synthesizes a materialized typed `Arrow::ColumnArray` of length `row_count`
       # filled with a Hive/table partition scalar value (or typed nulls when `raw_val`
-      # is `nil`).
+      # is `nil`, or is empty and the column is not a string). See `ColumnAdapter.constant`.
+      # Raises `Arrow::Error` if `raw_val` is not a value of the column's type.
       def build_partition_column(
         field : Arrow::Field,
         raw_val : String?,
@@ -557,59 +649,62 @@ module Arrow
         dt = field.data_type
         return null_array(dt, row_count, pool) if raw_val.nil?
 
-        parsed = Arrow::Predicate.parse_partition_value(raw_val, dt)
-        return null_array(dt, row_count, pool) if parsed.nil?
+        column = Literals.constant(dt, raw_val, row_count, pool)
+        return column if column
+        unless raw_val.empty? || raw_val == StorePaths::HIVE_DEFAULT_PARTITION || dt.null?
+          raise Arrow::Error.new("Invalid partition value #{raw_val.inspect} for column #{field.name.inspect} of type #{dt}")
+        end
+        null_array(dt, row_count, pool)
+      end
 
-        case dt.kind
-        when .null?
-          Arrow::NullColumnArray.new(row_count)
-        when .boolean?
-          bm = Arrow::ValidityBitmap.new_filled(row_count, parsed.as(Bool), pool: pool)
-          Arrow::BooleanArray.new(bm, nil, row_count)
-        when .int8?
-          alloc_filled_primitive(Int8, dt, parsed.as(Int8), row_count, pool)
-        when .int16?
-          alloc_filled_primitive(Int16, dt, parsed.as(Int16), row_count, pool)
-        when .int32?, .date32?
-          alloc_filled_primitive(Int32, dt, parsed.as(Int32), row_count, pool)
-        when .int64?, .timestamp?, .duration?
-          alloc_filled_primitive(Int64, dt, parsed.as(Int64), row_count, pool)
-        when .uint8?
-          alloc_filled_primitive(UInt8, dt, parsed.as(UInt8), row_count, pool)
-        when .uint16?
-          alloc_filled_primitive(UInt16, dt, parsed.as(UInt16), row_count, pool)
-        when .uint32?
-          alloc_filled_primitive(UInt32, dt, parsed.as(UInt32), row_count, pool)
-        when .uint64?
-          alloc_filled_primitive(UInt64, dt, parsed.as(UInt64), row_count, pool)
-        when .float32?
-          alloc_filled_primitive(Float32, dt, parsed.as(Float32), row_count, pool)
-        when .float64?
-          alloc_filled_primitive(Float64, dt, parsed.as(Float64), row_count, pool)
-        when .decimal128?
-          val = parsed.as(Int128)
-          buf = Arrow::AlignedBuffer.allocate(row_count.to_i64 * Arrow::Decimal128Array::BYTE_WIDTH.to_i64, pool: pool, zero: false)
-          ptr = buf.as_ptr(Int128)
-          i = 0
-          while i < row_count
-            ptr[i] = val
-            i += 1
+      # Decodes a Parquet row group into `out_schema`:
+      # - Reads present columns from their chunks, converting them if the table has a
+      #   wider type or other struct fields.
+      # - Synthesizes absent columns from `partition_values` if present, or their default
+      #   value or nulls for schema evolution.
+      #
+      # `sources` are those of a `PreparedFileScan`, and only the parts of nested columns
+      # in `out_schema` are read. With `selection`, only the rows at those positions are.
+      def decode_row_group(
+        io : IO,
+        rg : Arrow::Parquet::RowGroupMeta,
+        out_schema : Arrow::Schema,
+        sources : Array(FieldSource),
+        pool : Arrow::MemoryPool,
+        reader_scratch : Arrow::Parquet::Reader::Scratch,
+        partition_values : Hash(String, String?)? = nil,
+        selection : Slice(UInt32)? = nil,
+      ) : Arrow::RecordBatch
+        row_count = selection ? selection.size : row_count_of(rg)
+        Arrow::Handles.collect do |handles|
+          cols = sources.map do |source|
+            handles.add(decode_column(io, rg, source, pool, reader_scratch, partition_values, selection)).as(Arrow::ColumnArray)
           end
-          Arrow::Decimal128Array.new(buf, row_count, nil, dt)
-        when .utf8_view?
-          alloc_filled_utf8_view(parsed.as(String), row_count, pool)
-        when .binary_view?
-          alloc_filled_binary_view(parsed.as(Bytes), row_count, pool)
-        else
-          raise Arrow::UnsupportedError.new("Cannot synthesize partition column for type #{dt}")
+          Arrow::RecordBatch.new(out_schema, cols, row_count, nil)
         end
       end
 
-      # Decodes a Parquet row group into `out_schema` using `out_map`:
-      # - Reads present columns directly from Parquet chunks with zero-copy projection
-      #   and timestamp/timezone metadata adaptation.
-      # - Synthesizes absent columns from `partition_values` if present, or typed nulls
-      #   for schema evolution.
+      # Decodes or synthesizes one column of a row group. See `#decode_row_group`.
+      def decode_column(
+        io : IO,
+        rg : Arrow::Parquet::RowGroupMeta,
+        source : FieldSource,
+        pool : Arrow::MemoryPool,
+        reader_scratch : Arrow::Parquet::Reader::Scratch,
+        partition_values : Hash(String, String?)? = nil,
+        selection : Slice(UInt32)? = nil,
+      ) : Arrow::ColumnArray
+        node = source.node
+        if node.nil?
+          return absent_column(source.field, selection ? selection.size : row_count_of(rg), pool, partition_values, source)
+        end
+        type = node.data_type if node.leaf?
+        col = Arrow::Parquet::Reader.read_column(io, rg, node, pool, reader_scratch, selection, type)
+        ColumnAdapter.convert(col, source, pool)
+      end
+
+      # Like the other overload, for columns that are found by name or by their position in
+      # `out_map`, which is -1 for those that the file does not have.
       def decode_row_group(
         io : IO,
         rg : Arrow::Parquet::RowGroupMeta,
@@ -619,33 +714,30 @@ module Arrow
         pool : Arrow::MemoryPool,
         reader_scratch : Arrow::Parquet::Reader::Scratch,
         partition_values : Hash(String, String?)? = nil,
+        tree : Arrow::Parquet::SchemaTree? = nil,
+        selection : Slice(UInt32)? = nil,
       ) : Arrow::RecordBatch
-        row_count = rg.num_rows.to_i32
-        cols = Array(Arrow::ColumnArray).new(out_schema.size)
+        tree ||= Arrow::Parquet::SchemaTree.build(Arrow::Parquet::SchemaTree.elements_for(file_schema))
+        names = {} of String => String
+        out_schema.fields.each_with_index { |field, i| names[field.name] = out_map[i] < 0 ? ParquetFileTask::NOT_IN_FILE : file_schema[out_map[i]].name }
+        sources = FieldSource.all(out_schema, tree, FieldSource::Finder.new(SchemaMapping.by_name, tree, names))
+        decode_row_group(io, rg, out_schema, sources, pool, reader_scratch, partition_values, selection)
+      end
+
+      # :nodoc:
+      # Returns at most `rows` of `batch`, which is released.
+      def first_rows(batch : Arrow::RecordBatch, rows : Int64) : Arrow::RecordBatch
+        return batch if batch.row_count <= rows
         begin
-          out_schema.fields.each_with_index do |field, out_i|
-            fi = out_map[out_i]
-            if fi >= 0
-              ff = file_schema[fi]
-              read_field = if ff.data_type != field.data_type &&
-                              ff.data_type.kind == field.data_type.kind &&
-                              ff.data_type.time_unit == field.data_type.time_unit
-                             Arrow::Field.new(ff.name, field.data_type, nullable: ff.nullable?)
-                           else
-                             ff
-                           end
-              cols << Arrow::Parquet::Reader.read_column_chunk(io, rg.columns[fi], read_field, pool, reader_scratch)
-            elsif (pv = partition_values) && pv.has_key?(field.name)
-              cols << build_partition_column(field, pv[field.name], row_count, pool)
-            else
-              cols << null_array(field.data_type, row_count, pool)
-            end
-          end
-          Arrow::RecordBatch.new(out_schema, cols, row_count, nil)
-        rescue ex
-          cols.each(&.release)
-          raise ex
+          batch.slice(0, rows.to_i32)
+        ensure
+          batch.release
         end
+      end
+
+      private def row_count_of(rg : Arrow::Parquet::RowGroupMeta) : Int32
+        raise Arrow::UnsupportedError.new("Parquet row group of #{rg.num_rows} rows does not fit a record batch") if rg.num_rows > Int32::MAX
+        rg.num_rows.to_i32
       end
 
       # Resolves sorted deleted row positions for a `ParquetFileTask`, combining
@@ -660,7 +752,7 @@ module Arrow
         del_paths = task.delete_file_paths
         return eager if del_paths.nil? || del_paths.empty?
 
-        loaded = PositionalDeletes.load_single_file_positions(store, del_paths, pool: pool, meta_cache: meta_cache)
+        loaded = PositionalDeletes.load_single_file_positions(store, del_paths, pool: pool, meta_cache: meta_cache, decryption: task.decryption, decryptions: task.delete_decryptions)
         return eager unless loaded
         return loaded if eager.nil? || eager.empty?
 
@@ -670,88 +762,6 @@ module Arrow
         merged.sort!
         merged.uniq!
         merged
-      end
-
-      private def alloc_null_primitive(
-        type : T.class,
-        dt : Arrow::DataType,
-        length : Int32,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(length.to_i64 * sizeof(T).to_i64, pool: pool, zero: true)
-        begin
-          vb = Arrow::ValidityBitmap.new_filled(length, false, pool: pool)
-          Arrow::PrimitiveArray(T).new(buf, length, vb, dt)
-        rescue ex
-          buf.release
-          raise ex
-        end
-      end
-
-      private def alloc_filled_primitive(
-        type : T.class,
-        dt : Arrow::DataType,
-        value : T,
-        length : Int32,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(length.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
-        ptr = buf.as_ptr(T)
-        i = 0
-        while i < length
-          ptr[i] = value
-          i += 1
-        end
-        Arrow::PrimitiveArray(T).new(buf, length, nil, dt)
-      end
-
-      private def alloc_filled_utf8_view(
-        str : String,
-        length : Int32,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::Utf8ViewArray
-        bytes = str.to_slice
-        views, data_bufs = build_filled_views(bytes, length, pool)
-        Arrow::Utf8ViewArray.new(views, data_bufs, length, nil)
-      end
-
-      private def alloc_filled_binary_view(
-        bytes : Bytes,
-        length : Int32,
-        pool : Arrow::MemoryPool,
-      ) : Arrow::BinaryViewArray
-        views, data_bufs = build_filled_views(bytes, length, pool)
-        Arrow::BinaryViewArray.new(views, data_bufs, length, nil)
-      end
-
-      private def build_filled_views(
-        bytes : Bytes,
-        length : Int32,
-        pool : Arrow::MemoryPool,
-      ) : {Arrow::AlignedBuffer, Array(Arrow::AlignedBuffer)}
-        views = Arrow::AlignedBuffer.allocate(length.to_i64 * sizeof(Arrow::StringView).to_i64, pool: pool, zero: false)
-        data_bufs = [] of Arrow::AlignedBuffer
-        begin
-          sv = if bytes.size <= Arrow::StringView::INLINE_MAX_LEN
-                 Arrow::StringView.make_inline(bytes.to_unsafe, bytes.size)
-               else
-                 dbuf = Arrow::AlignedBuffer.allocate(bytes.size.to_i64, pool: pool, zero: false)
-                 Arrow::AlignedLibC.memcpy(dbuf.data_ptr.as(Void*), bytes.to_unsafe.as(Void*), bytes.size.to_u64)
-                 data_bufs << dbuf
-                 Arrow::StringView.make_outline(bytes.to_unsafe, bytes.size, 0, 0)
-               end
-          vptr = views.as_ptr(Arrow::StringView)
-          i = 0
-          while i < length
-            vptr[i] = sv
-            i += 1
-          end
-          {views, data_bufs}
-        rescue ex
-          data_bufs.each(&.release)
-          views.release
-          raise ex
-        end
       end
     end
 
@@ -802,14 +812,15 @@ module Arrow
       @file_idx : Int32 = 0
       @emitted : Int64 = 0_i64
       @closed : Bool = false
+      @failure : Exception?
 
       @cur_io : IO? = nil
       @cur_owned_io : Bool = false
-      @cur_file_schema : Arrow::Schema? = nil
-      @cur_out_map : Array(Int32)? = nil
+      @cur_scan : PreparedFileScan? = nil
+      # Rows still to be made up for a file that has none of the columns.
+      @cur_synthesized = 0_i64
       @cur_rgs : Array({Arrow::Parquet::RowGroupMeta, Int64})? = nil
       @cur_rg_idx : Int32 = 0
-      @cur_file_deletes : Array(Int64)? = nil
       @cur_partition_values : Hash(String, String?)? = nil
 
       # Creates a synchronous `DirectParquetStream` over `files` in `store`.
@@ -831,6 +842,7 @@ module Arrow
         @cancellation : Arrow::CancellationToken? = nil,
         @delete_mode : DeleteMode = DeleteMode::SelectionVector,
         @case_insensitive : Bool = false,
+        @mapping : SchemaMapping? = nil,
       )
         @scratch = ParquetScratchPool.acquire
         @narrow_projection = if proj = @projection
@@ -840,14 +852,34 @@ module Arrow
                              end
       end
 
+      # Returns the next batch, or `nil` after the last one. Raises
+      # `Arrow::CancelledError` if the scan was cancelled before that. After an error, all
+      # further calls raise the same.
       def next_batch : Arrow::RecordBatch?
+        # Going on after an error would leave out rows.
+        @failure.try { |error| raise error }
+        begin
+          read_batch
+        rescue ex
+          @failure = ex
+          begin
+            close
+          rescue
+            # The first error says more.
+          end
+          raise ex
+        end
+      end
+
+      private def read_batch : Arrow::RecordBatch?
         return nil if @closed
 
         limit = @limit
         cancel = @cancellation
 
         loop do
-          if (cancel && cancel.cancelled?) || (limit && @emitted >= limit)
+          cancel.try(&.check!)
+          if limit && @emitted >= limit
             close
             return nil
           end
@@ -856,63 +888,63 @@ module Arrow
             rg, rg_start_row = rgs[@cur_rg_idx]
             @cur_rg_idx += 1
 
-            # Skip decoding entire row group if all its rows are deleted.
-            if del_range = PositionalDeletes.deleted_range_for_row_group(@cur_file_deletes, rg_start_row, rg.num_rows)
-              if (del_range[1] - del_range[0]).to_i64 >= rg.num_rows
-                close_current_file if @cur_rg_idx >= rgs.size
-                next
-              end
-            end
-
+            scan = @cur_scan.not_nil!
             io = @cur_io.not_nil!
-            file_schema = @cur_file_schema.not_nil!
-            out_map = @cur_out_map.not_nil!
-            sc = @scratch.not_nil!
+            rows = scan.rows_to_read(io, rg, rg_start_row)
+            if rows && rows.empty?
+              close_current_file if @cur_rg_idx >= rgs.size
+              next
+            end
 
             batch = ParquetScanHelpers.decode_row_group(
               io,
               rg,
-              file_schema,
               @schema,
-              out_map,
+              scan.sources,
               @pool,
-              sc.reader,
+              @scratch.not_nil!.reader,
               partition_values: @cur_partition_values,
+              selection: rows,
             )
             @metrics.try(&.record_row_groups_read(1))
 
-            filtered = PositionalDeletes.apply(
-              batch,
-              rg_start_row,
-              @cur_file_deletes,
-              @pool,
-              mode: @delete_mode,
-            )
-            unless filtered
-              close_current_file if @cur_rg_idx >= rgs.size
-              next
+            unless rows
+              filtered = PositionalDeletes.apply(
+                batch,
+                rg_start_row,
+                scan.file_deletes,
+                @pool,
+                mode: @delete_mode,
+              )
+              unless filtered
+                close_current_file if @cur_rg_idx >= rgs.size
+                next
+              end
+              batch = filtered
             end
-            batch = filtered
 
             if limit
-              rem = (limit - @emitted).to_i32
+              rem = limit - @emitted
               if rem <= 0
                 batch.release
                 close
                 return nil
               end
-              if batch.row_count > rem
-                sliced = batch.slice(0, rem)
-                batch.release
-                batch = sliced
-              end
+              batch = ParquetScanHelpers.first_rows(batch, rem)
             end
 
             @emitted += batch.row_count.to_i64
             @metrics.try(&.record_rows_read(batch.row_count))
-            close_current_file if @cur_rg_idx >= rgs.size
+            begin
+              close_current_file if @cur_rg_idx >= rgs.size
+            rescue ex
+              batch.release
+              raise ex
+            end
             return batch
           end
+
+          return synthesized_batch(limit) if @cur_synthesized > 0
 
           close_current_file
           if @file_idx >= @files.size
@@ -922,9 +954,7 @@ module Arrow
 
           task = @files[@file_idx]
           @file_idx += 1
-          if synthesized = open_next_file(task, limit)
-            return synthesized
-          end
+          open_next_file(task)
         end
       end
 
@@ -932,6 +962,7 @@ module Arrow
         return if @closed
         @closed = true
         close_current_file
+      ensure
         if sc = @scratch
           @scratch = nil
           ParquetScratchPool.release(sc)
@@ -939,20 +970,18 @@ module Arrow
       end
 
       private def close_current_file : Nil
-        if io = @cur_io
-          io.close if @cur_owned_io
-          @cur_io = nil
-          @cur_owned_io = false
-        end
-        @cur_file_schema = nil
-        @cur_out_map = nil
+        io = @cur_io if @cur_owned_io
+        @cur_io = nil
+        @cur_owned_io = false
+        @cur_scan = nil
+        @cur_synthesized = 0_i64
         @cur_rgs = nil
         @cur_rg_idx = 0
-        @cur_file_deletes = nil
         @cur_partition_values = nil
+        io.try(&.close)
       end
 
-      private def open_next_file(task : ParquetFileTask, limit : Int64?) : Arrow::RecordBatch?
+      private def open_next_file(task : ParquetFileTask) : Nil
         prep = ParquetScanHelpers.prepare_file_scan(
           store: @store,
           out_schema: @schema,
@@ -965,21 +994,23 @@ module Arrow
           bloom_cache: @bloom_cache,
           metrics: @metrics,
           case_insensitive: @case_insensitive,
+          table_schema: @full_schema,
+          mapping: @mapping,
         )
 
         case prep.status
         when .empty?
           nil
         when .synthesize_only?
-          emit_synthesized_batch(prep.synthesized_rows, prep.file_deletes, task.partition_values, limit)
+          @cur_synthesized = PositionalDeletes.surviving_row_count(prep.synthesized_rows, prep.file_deletes)
+          @cur_scan = prep
+          @cur_partition_values = task.partition_values
         when .ready?
           @cur_io = prep.io
           @cur_owned_io = prep.owned_io?
-          @cur_file_schema = prep.file_schema
-          @cur_out_map = prep.out_map
+          @cur_scan = prep
           @cur_rgs = prep.rgs
           @cur_rg_idx = 0
-          @cur_file_deletes = prep.file_deletes
           @cur_partition_values = task.partition_values
           nil
         end
@@ -988,389 +1019,16 @@ module Arrow
         raise ex
       end
 
-      private def emit_synthesized_batch(
-        num_rows : Int64,
-        file_deletes : Array(Int64)?,
-        partition_values : Hash(String, String?)?,
-        limit : Int64?,
-      ) : Arrow::RecordBatch?
-        effective = PositionalDeletes.surviving_row_count(num_rows, file_deletes)
-        effective = Math.min(effective, limit - @emitted) if limit
-        return nil if effective <= 0_i64
-        batch = ParquetScanHelpers.build_null_batch(@schema, effective.to_i32, @pool, partition_values: partition_values)
+      private def synthesized_batch(limit : Int64?) : Arrow::RecordBatch
+        rows = Math.min(@cur_synthesized, ParquetScanHelpers::MAX_SYNTHESIZED_ROWS)
+        rows = Math.min(rows, limit - @emitted) if limit
+        batch = ParquetScanHelpers.build_null_batch(@schema, rows.to_i32, @pool, partition_values: @cur_partition_values, sources: @cur_scan.try(&.sources))
+        @cur_synthesized -= rows
         @emitted += batch.row_count.to_i64
         @metrics.try(&.record_rows_read(batch.row_count))
         batch
       end
     end
-
-    {% if flag?(:execution_context) %}
-      # Multi-worker parallel `Arrow::BatchStream` decoding multiple Parquet files
-      # concurrently across `ParallelScanContext` (up to 16 workers).
-      #
-      # Guarantees:
-      # - Isolated `local_cancel` token: EOF, errors, or `close()` NEVER cancel the
-      #   caller's `external_cancel` token.
-      # - Supports both unordered high-throughput streaming (`preserve_order: false`)
-      #   and deterministic per-file ordering (`preserve_order: true`).
-      # - Zero `MemoryPool` leaks on normal EOF, `limit` stop, early `close()`, or error.
-      #
-      # ```
-      # stream = Arrow::Dataset::ParallelParquetStream.spawn(
-      #   store: store,
-      #   full_schema: schema,
-      #   out_schema: schema,
-      #   files: tasks,
-      #   pool: pool,
-      # )
-      # batches = stream.collect_batches
-      # batches.each(&.release)
-      # ```
-      class ParallelParquetStream
-        include Arrow::BatchStream
-
-        private alias Message = Arrow::RecordBatch | Exception
-
-        # Projected output `Arrow::Schema` emitted by this stream.
-        getter schema : Arrow::Schema
-
-        @shared_channel : Channel(Message)?
-        @file_channels : Array(Channel(Message))?
-        @cur_file_idx : Int32 = 0
-        @local_cancel : Arrow::CancellationToken
-        @external_cancel : Arrow::CancellationToken?
-        @limit : Int64?
-        @emitted : Int64 = 0_i64
-        @done : WaitGroup
-        @closed = Atomic(Bool).new(false)
-
-        # Spawns parallel worker fibers across `pctx` (or `ParallelScanContext.resolve`)
-        # to decode `files` concurrently and returns the pull-based `ParallelParquetStream`.
-        def self.spawn(
-          store : ::ObjectStore,
-          full_schema : Arrow::Schema,
-          out_schema : Arrow::Schema,
-          files : Array(ParquetFileTask),
-          projection : Array(Int32)? = nil,
-          predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
-          limit : Int64? = nil,
-          pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-          meta_cache : ParquetMetaCache? = nil,
-          bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
-          metrics : Arrow::Stats::ReadMetrics? = nil,
-          cancellation : Arrow::CancellationToken? = nil,
-          delete_mode : DeleteMode = DeleteMode::SelectionVector,
-          preserve_order : Bool = false,
-          case_insensitive : Bool = false,
-          pctx : Fiber::ExecutionContext::Parallel? = nil,
-        ) : ParallelParquetStream
-          ctx = pctx || ParallelScanContext.resolve || raise Arrow::Error.new("ParallelScanContext unavailable")
-          worker_count = Math.min(files.size, Math.min(ctx.capacity, ParallelScanContext::MAX_WORKERS))
-          done = WaitGroup.new(worker_count)
-          narrow_projection = projection ? (projection.size * 2 < full_schema.size) : false
-          # Isolated cancellation token so closing this stream never mutates caller's token.
-          local_cancel = Arrow::CancellationToken.new
-
-          shared_ch : Channel(Message)? = nil
-          file_chs : Array(Channel(Message))? = nil
-          if preserve_order
-            file_chs = Array(Channel(Message)).new(files.size) { Channel(Message).new(8) }
-          else
-            shared_ch = Channel(Message).new(Math.max(16, worker_count * 2))
-          end
-
-          next_idx = Atomic(Int32).new(0)
-          remaining = Atomic(Int32).new(worker_count)
-          has_error = Atomic(Int32).new(0)
-
-          stream = new(
-            out_schema,
-            shared_ch,
-            file_chs,
-            local_cancel,
-            cancellation,
-            limit,
-            done,
-          )
-
-          worker_count.times do
-            ctx.spawn do
-              sc = ParquetScratchPool.acquire
-              begin
-                loop do
-                  break if cancelled?(local_cancel, cancellation)
-                  idx = next_idx.add(1)
-                  break if idx >= files.size
-
-                  task = files[idx]
-                  target_ch = file_chs ? file_chs[idx] : shared_ch.not_nil!
-                  begin
-                    process_file(
-                      store,
-                      out_schema,
-                      task,
-                      predicates,
-                      pool,
-                      meta_cache,
-                      bloom_cache,
-                      metrics,
-                      delete_mode,
-                      case_insensitive,
-                      narrow_projection,
-                      sc,
-                      target_ch,
-                      local_cancel,
-                      cancellation,
-                    )
-                  rescue ex
-                    if has_error.swap(1) == 0
-                      begin
-                        target_ch.send(ex)
-                      rescue Channel::ClosedError
-                      end
-                      local_cancel.cancel
-                    end
-                    break
-                  ensure
-                    target_ch.close if file_chs
-                  end
-                end
-              ensure
-                ParquetScratchPool.release(sc)
-                if remaining.sub(1) == 1
-                  if fchs = file_chs
-                    fchs.each(&.close)
-                  elsif sch = shared_ch
-                    sch.close
-                  end
-                end
-                done.done
-              end
-            end
-          end
-
-          ctx.scale_up(to: Math.min(ctx.capacity, worker_count))
-
-          stream
-        end
-
-        private def self.process_file(
-          store : ::ObjectStore,
-          out_schema : Arrow::Schema,
-          task : ParquetFileTask,
-          predicates : Array(Arrow::Predicate),
-          pool : Arrow::MemoryPool,
-          meta_cache : ParquetMetaCache?,
-          bloom_cache : Arrow::Parquet::BloomFilterCache?,
-          metrics : Arrow::Stats::ReadMetrics?,
-          delete_mode : DeleteMode,
-          case_insensitive : Bool,
-          narrow_projection : Bool,
-          sc : ScanScratch,
-          ch : Channel(Message),
-          local_cancel : Arrow::CancellationToken,
-          external_cancel : Arrow::CancellationToken?,
-        ) : Nil
-          prep = ParquetScanHelpers.prepare_file_scan(
-            store: store,
-            out_schema: out_schema,
-            task: task,
-            predicates: predicates,
-            pool: pool,
-            scratch: sc,
-            narrow_projection: narrow_projection,
-            meta_cache: meta_cache,
-            bloom_cache: bloom_cache,
-            metrics: metrics,
-            case_insensitive: case_insensitive,
-          )
-
-          case prep.status
-          when .empty?
-            return
-          when .synthesize_only?
-            rows = PositionalDeletes.surviving_row_count(prep.synthesized_rows, prep.file_deletes)
-            if rows > 0_i64
-              batch = ParquetScanHelpers.build_null_batch(out_schema, rows.to_i32, pool, partition_values: task.partition_values)
-              metrics.try(&.record_rows_read(batch.row_count))
-              send_batch(ch, local_cancel, external_cancel, batch)
-            end
-            return
-          when .ready?
-            io = prep.io.not_nil!
-            file_schema = prep.file_schema.not_nil!
-            out_map = prep.out_map.not_nil!
-            rgs = prep.rgs.not_nil!
-            file_deletes = prep.file_deletes
-            begin
-              rgs.each do |(rg, rg_start_row)|
-                break if cancelled?(local_cancel, external_cancel)
-
-                if del_range = PositionalDeletes.deleted_range_for_row_group(file_deletes, rg_start_row, rg.num_rows)
-                  next if (del_range[1] - del_range[0]).to_i64 >= rg.num_rows
-                end
-
-                batch = ParquetScanHelpers.decode_row_group(
-                  io,
-                  rg,
-                  file_schema,
-                  out_schema,
-                  out_map,
-                  pool,
-                  sc.reader,
-                  partition_values: task.partition_values,
-                )
-                metrics.try(&.record_row_groups_read(1))
-
-                filtered = PositionalDeletes.apply(
-                  batch,
-                  rg_start_row,
-                  file_deletes,
-                  pool,
-                  mode: delete_mode,
-                )
-                next unless filtered
-
-                metrics.try(&.record_rows_read(filtered.row_count))
-                break unless send_batch(ch, local_cancel, external_cancel, filtered)
-              end
-            ensure
-              prep.close_io
-            end
-          end
-        end
-
-        @[AlwaysInline]
-        private def self.cancelled?(
-          local_cancel : Arrow::CancellationToken,
-          external_cancel : Arrow::CancellationToken?,
-        ) : Bool
-          local_cancel.cancelled? || (external_cancel ? external_cancel.cancelled? : false)
-        end
-
-        private def self.send_batch(
-          ch : Channel(Message),
-          local_cancel : Arrow::CancellationToken,
-          external_cancel : Arrow::CancellationToken?,
-          batch : Arrow::RecordBatch,
-        ) : Bool
-          if cancelled?(local_cancel, external_cancel)
-            batch.release
-            return false
-          end
-          begin
-            ch.send(batch)
-            true
-          rescue Channel::ClosedError
-            batch.release
-            false
-          end
-        end
-
-        # Initializes a `ParallelParquetStream` around pre-created worker channels
-        # and synchronization primitives; callers should normally use `.spawn`.
-        def initialize(
-          @schema : Arrow::Schema,
-          @shared_channel : Channel(Message)?,
-          @file_channels : Array(Channel(Message))?,
-          @local_cancel : Arrow::CancellationToken,
-          @external_cancel : Arrow::CancellationToken?,
-          @limit : Int64?,
-          @done : WaitGroup,
-        )
-        end
-
-        def next_batch : Arrow::RecordBatch?
-          return nil if @closed.get
-
-          if (ext = @external_cancel) && ext.cancelled?
-            close
-            return nil
-          end
-
-          if (lim = @limit) && @emitted >= lim
-            close
-            return nil
-          end
-
-          msg = receive_next_message
-          if msg.nil?
-            close
-            return nil
-          end
-
-          case msg
-          when Exception
-            close
-            raise msg
-          when Arrow::RecordBatch
-            batch = msg
-            if lim = @limit
-              rem = (lim - @emitted).to_i32
-              if rem <= 0
-                batch.release
-                close
-                return nil
-              end
-              if batch.row_count > rem
-                sliced = batch.slice(0, rem)
-                batch.release
-                batch = sliced
-              end
-              @emitted += batch.row_count.to_i64
-              close if @emitted >= lim
-            else
-              @emitted += batch.row_count.to_i64
-            end
-            batch
-          end
-        end
-
-        def close : Nil
-          prev = @closed.swap(true)
-          return if prev
-
-          @local_cancel.cancel
-          if sch = @shared_channel
-            sch.close
-            drain_channel(sch)
-          elsif fchs = @file_channels
-            fchs.each do |ch|
-              ch.close
-              drain_channel(ch)
-            end
-          end
-          @done.wait
-          # Drain any race-window batches queued just before worker exit.
-          if sch = @shared_channel
-            drain_channel(sch)
-          elsif fchs = @file_channels
-            fchs.each { |ch| drain_channel(ch) }
-          end
-        end
-
-        private def receive_next_message : Message?
-          if sch = @shared_channel
-            sch.receive?
-          elsif fchs = @file_channels
-            while @cur_file_idx < fchs.size
-              msg = fchs[@cur_file_idx].receive?
-              return msg unless msg.nil?
-              @cur_file_idx += 1
-            end
-            nil
-          else
-            nil
-          end
-        end
-
-        private def drain_channel(ch : Channel(Message)) : Nil
-          while (queued = ch.receive?)
-            queued.release if queued.is_a?(Arrow::RecordBatch)
-          end
-        end
-      end
-    {% end %}
 
     # Ready-to-use multi-file Parquet `Arrow::Dataset::ScanPlan` usable directly
     # by `ParquetDataset` and lakehouse tables (`arrow-delta`, `arrow-iceberg`,
@@ -1425,6 +1083,9 @@ module Arrow
       # Returns `true` when physical column resolution falls back to case-insensitive matching.
       getter? case_insensitive : Bool
 
+      # How to find the columns of the files, which is by name if not given.
+      getter mapping : SchemaMapping?
+
       # Human-readable plan prefix used by `#describe` (for example `"ParquetDatasetScan"`).
       getter label : String
 
@@ -1434,6 +1095,9 @@ module Arrow
 
       # Creates a `ParquetScanPlan` over `files` in `store` with optional
       # projection, predicates, limit, caches, delete mode, and ordering options.
+      #
+      # `read_schema` is returned instead of the projected `full_schema`, and may have
+      # only parts of its nested columns.
       def initialize(
         @store : ::ObjectStore,
         @full_schema : Arrow::Schema,
@@ -1449,9 +1113,13 @@ module Arrow
         @preserve_order : Bool = false,
         @case_insensitive : Bool = false,
         @label : String = "ParquetScan",
+        read_schema : Arrow::Schema? = nil,
+        @mapping : SchemaMapping? = nil,
       )
         @predicates = predicates.dup
-        @schema = if proj = @projection
+        @schema = if read_schema
+                    read_schema
+                  elsif proj = @projection
                     @full_schema.project(proj)
                   else
                     @full_schema
@@ -1477,7 +1145,7 @@ module Arrow
         end
 
         {% if flag?(:execution_context) %}
-          if parallel && @files.size >= 2 && @limit.nil?
+          if parallel && @limit.nil? && ParallelParquetStream.worthwhile?(@files)
             if pctx = ParallelScanContext.resolve
               return ParallelParquetStream.spawn(
                 store: @store,
@@ -1496,6 +1164,7 @@ module Arrow
                 preserve_order: @preserve_order,
                 case_insensitive: @case_insensitive,
                 pctx: pctx,
+                mapping: @mapping,
               )
             end
           end
@@ -1516,6 +1185,7 @@ module Arrow
           cancellation: cancellation,
           delete_mode: @delete_mode,
           case_insensitive: @case_insensitive,
+          mapping: @mapping,
         )
       end
 
@@ -1571,11 +1241,16 @@ module Arrow
       @file_idx : Int32 = 0
       @emitted : Int64 = 0_i64
       @closed : Bool = false
+      @failure : Exception?
       @cur_io : IO? = nil
       @cur_owned_io : Bool = false
       @cur_stream : Arrow::BatchStream? = nil
 
       # Creates a sequential `MultiFileStream` reading `paths` from `store` via `format`.
+      #
+      # `partition_values` has, for each path, the columns of `full_schema` that are not
+      # read from the file. `projection` and `schema` may refer to them. The files have none
+      # of them, unless `file_columns` has the names of all columns that they have.
       def initialize(
         @store : ::ObjectStore,
         @format : Arrow::File::Format,
@@ -1587,35 +1262,66 @@ module Arrow
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @cancellation : Arrow::CancellationToken? = nil,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
+        full_schema : Arrow::Schema? = nil,
+        @partition_values : Array(Hash(String, String?))? = nil,
+        file_columns : Array(String)? = nil,
       )
+        @file_schema = @schema
+        if (partitions = @partition_values.try(&.first?)) && !partitions.empty?
+          whole = full_schema || @schema
+          names = file_columns || whole.column_names.reject { |name| partitions.has_key?(name) }
+          fields = @schema.fields.reject { |field| partitions.has_key?(field.name) }
+          # Something has to be read to know the number of rows.
+          fields << whole[whole.index_of(names[0])] if fields.empty? && !names.empty?
+          @file_schema = Arrow::Schema.new(fields)
+          @projection = fields.map { |field| names.index!(field.name) }
+          @predicates = @predicates.reject { |predicate| predicate.referenced_columns.any? { |name| partitions.has_key?(name) } }
+        end
       end
 
+      # Returns the next batch, or `nil` after the last one. Raises
+      # `Arrow::CancelledError` if the scan was cancelled before that. After an error, all
+      # further calls raise the same.
       def next_batch : Arrow::RecordBatch?
+        # Going on after an error would leave out rows.
+        @failure.try { |error| raise error }
+        begin
+          read_batch
+        rescue ex
+          @failure = ex
+          begin
+            close
+          rescue
+            # The first error says more.
+          end
+          raise ex
+        end
+      end
+
+      private def read_batch : Arrow::RecordBatch?
         return nil if @closed
 
         limit = @limit
         cancel = @cancellation
 
         loop do
-          if (cancel && cancel.cancelled?) || (limit && @emitted >= limit)
+          cancel.try(&.check!)
+          if limit && @emitted >= limit
             close
             return nil
           end
 
           if cs = @cur_stream
             if batch = cs.next_batch
+              batch = add_partitions(batch)
               if limit
-                rem = (limit - @emitted).to_i32
+                rem = limit - @emitted
                 if rem <= 0
                   batch.release
                   close
                   return nil
                 end
-                if batch.row_count > rem
-                  sliced = batch.slice(0, rem)
-                  batch.release
-                  batch = sliced
-                end
+                batch = ParquetScanHelpers.first_rows(batch, rem)
               end
               @emitted += batch.row_count.to_i64
               return batch
@@ -1652,6 +1358,37 @@ module Arrow
         end
       end
 
+      # Puts the partition columns of the current file into `batch`, which is released.
+      private def add_partitions(batch : Arrow::RecordBatch) : Arrow::RecordBatch
+        return batch if @file_schema.same?(@schema)
+        values = @partition_values.not_nil![@file_idx - 1]
+        columns = [] of Arrow::ColumnArray
+        begin
+          @schema.fields.each do |field|
+            columns << if at = values.has_key?(field.name) ? nil : @file_schema.index_of(field.name)
+              batch.columns[at].retain
+            else
+              # A selection refers to rows of the columns.
+              rows = batch.columns.first?.try(&.length) || batch.row_count
+              ParquetScanHelpers.build_partition_column(field, values[field.name], rows, @pool)
+            end
+          end
+          whole = Arrow::RecordBatch.new(@schema, columns, columns[0]?.try(&.length) || batch.row_count, nil)
+          columns = [] of Arrow::ColumnArray
+          return whole unless selection = batch.selection
+          begin
+            whole.with_selection(selection)
+          ensure
+            whole.release
+          end
+        rescue ex
+          columns.each(&.release)
+          raise ex
+        ensure
+          batch.release
+        end
+      end
+
       private def open_next_file(path : String, limit : Int64?) : Nil
         io : IO = if @store.is_a?(::ObjectStore::MemoryObjectStore)
           @cur_owned_io = false
@@ -1671,7 +1408,11 @@ module Arrow
           cancellation: @cancellation,
           metrics: @metrics,
         )
-        @cur_stream = @format.open_stream(io, opts)
+        stream = @cur_stream = @format.open_stream(io, opts)
+        # Columns are projected by position, which only works for files laid out alike.
+        if stream.schema.column_names != @file_schema.column_names
+          raise Arrow::SchemaError.new("File #{path.inspect} has columns #{stream.schema.column_names}, but the dataset expects #{@file_schema.column_names}")
+        end
       rescue ex
         close_current_file
         raise ex
@@ -1736,6 +1477,8 @@ module Arrow
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         @limit : Int64? = nil,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
+        @partition_values : Array(Hash(String, String?))? = nil,
+        @file_columns : Array(String)? = nil,
       )
         @predicates = predicates.dup
         @schema = if proj = @projection
@@ -1771,6 +1514,9 @@ module Arrow
           pool: pool,
           cancellation: cancellation,
           metrics: metrics || @metrics,
+          full_schema: @full_schema,
+          partition_values: @partition_values,
+          file_columns: @file_columns,
         )
       end
 
@@ -1815,10 +1561,16 @@ module Arrow
       # Dataset `Arrow::Schema` (either provided explicitly or inferred from the first file).
       getter schema : Arrow::Schema
 
+      # Values of the partition columns, which are not read from the files, for each file.
+      getter partition_values : Array(Hash(String, String?))?
+
+      # Columns of the files, if that is known.
+      @file_columns : Array(String)?
       @metrics : Arrow::Stats::ReadMetrics?
 
       # Discovers all objects under `prefix` in `store` whose extensions match
       # `format.file_extensions` and builds a `FileDataset` in sorted path order.
+      # `hive` and `partition_schema` are as for `ParquetDataset.from_prefix`.
       #
       # ```
       # ds = Arrow::Dataset::FileDataset.from_prefix(store, "events", format)
@@ -1830,13 +1582,17 @@ module Arrow
         format : Arrow::File::Format,
         schema : Arrow::Schema? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
+        hive : Bool = true,
+        partition_schema : Arrow::Schema? = nil,
       ) : FileDataset
         exts = format.file_extensions.map { |e| (e.starts_with?('.') ? e : ".#{e}").downcase }
-        matched = store.list(prefix).select do |p|
-          low = p.downcase
-          exts.any? { |ext| low.ends_with?(ext) }
-        end.sort!
-        new(store, matched, format, schema: schema, metrics: metrics)
+        found = HivePartitions.discover(store, prefix, exts)
+        fields = hive ? HivePartitions.fields(found.map(&.values), partition_schema || schema) : [] of Arrow::Field
+        return new(store, found.map(&.path), format, schema: schema, metrics: metrics) if fields.empty?
+        new(
+          store, found.map(&.path), format, schema: schema, metrics: metrics,
+          partition_fields: fields, partition_values: found.map(&.values), partition_schema: partition_schema,
+        )
       end
 
       # Creates a `FileDataset` over explicit object-store `paths` using `format`.
@@ -1849,9 +1605,31 @@ module Arrow
         @format : Arrow::File::Format,
         schema : Arrow::Schema? = nil,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
+        partition_fields : Array(Arrow::Field) = [] of Arrow::Field,
+        partition_values : Array(Hash(String, String?))? = nil,
+        partition_schema : Arrow::Schema? = nil,
       )
         @paths = paths.dup
-        @schema = schema || infer_schema!
+        if partition_values && partition_values.size != @paths.size
+          raise ArgumentError.new("Expected partition values for #{@paths.size} files, got #{partition_values.size}")
+        end
+        inferred = schema || infer_schema!
+        names = partition_fields.map(&.name)
+        if schema
+          # The files are taken to have only the other columns.
+          names.select! { |name| inferred.index_of?(name) }
+        elsif partition_values
+          # A column of the files is needed if one of them is not in such a directory.
+          names.select! { |name| inferred.index_of?(name).nil? || partition_values.all?(&.has_key?(name)) }
+          @file_columns = inferred.column_names
+        end
+        values = partition_values.try(&.map { |row| names.to_h { |name| {name, row[name]?} } }) unless names.empty?
+        @partition_values = values
+        @schema = if schema || values.nil?
+                    inferred
+                  else
+                    HivePartitions.merge_schema(inferred, values, partition_schema || Arrow::Schema.new(partition_fields.reject { |field| inferred.index_of?(field.name) }))
+                  end
       end
 
       # Builds a `FileScanPlan` applying optional column projection, normalized
@@ -1868,16 +1646,26 @@ module Arrow
         norm_preds = Arrow::Predicate.normalize_for_schema(predicates, @schema)
         eff_metrics = metrics || @metrics
         eff_metrics.try(&.record_files_total(@paths.size))
+        paths = @paths
+        values = @partition_values
+        if (all = @partition_values) && !norm_preds.empty?
+          kept = (0...all.size).reject { |i| HivePartitions.excluded?(all[i], norm_preds, @schema) }
+          paths = kept.map { |i| @paths[i] }
+          values = kept.map { |i| all[i] }
+          eff_metrics.try(&.record_files_pruned(@paths.size - paths.size)) if paths.size < @paths.size
+        end
         FileScanPlan.new(
           store: @store,
           format: @format,
           full_schema: @schema,
-          paths: @paths,
-          pruned_files: 0,
+          paths: paths,
+          pruned_files: @paths.size - paths.size,
           projection: resolved_proj,
           predicates: norm_preds,
           limit: limit,
           metrics: eff_metrics,
+          partition_values: values,
+          file_columns: @file_columns,
         )
       end
 
@@ -1935,7 +1723,7 @@ module Arrow
       @metrics : Arrow::Stats::ReadMetrics?
 
       # Builds a `ParquetDataset` from explicit object-store `paths`, probing each
-      # file's byte size via `store.head_size`.
+      # file's byte size via `store.head_size`. `decryption` has the keys of encrypted files.
       #
       # ```
       # ds = Arrow::Dataset::ParquetDataset.from_paths(
@@ -1955,10 +1743,11 @@ module Arrow
         delete_mode : DeleteMode = DeleteMode::SelectionVector,
         preserve_order : Bool = false,
         case_insensitive : Bool = false,
+        decryption : Arrow::Parquet::Decryption? = nil,
       ) : ParquetDataset
         tasks = paths.map do |path|
-          size = store.head_size(path)
-          ParquetFileTask.new(path: path, size: size)
+          version = FileVersion.of(store, path)
+          ParquetFileTask.new(path: path, size: version.size, version: version.tag || "", decryption: decryption)
         end
         new(
           store: store,
@@ -1974,7 +1763,20 @@ module Arrow
       end
 
       # Discovers all `.parquet` objects under `prefix` in `store` in sorted order
-      # and builds a `ParquetDataset`.
+      # and builds a `ParquetDataset`. See `HivePartitions.discover`.
+      #
+      # Directories below `prefix` that are named like `year=2024` become columns at the
+      # end of the schema, unless `hive` is `false`. Their types are those in
+      # `partition_schema`, or are guessed from the values. When `schema` is given, only
+      # the partition columns in it are available. For a file that also has such a column,
+      # the directory counts. One that is not below such a directory keeps its own column.
+      # `decryption` has the keys of encrypted files.
+      #
+      # ```
+      # ds = Arrow::Dataset::ParquetDataset.from_prefix(store, "sales")
+      # ds.schema.column_names # => ["id", "amount", "year"]
+      # ds.read_batches(predicates: [Arrow::Predicate.eq("year", 2024)], pool: pool)
+      # ```
       def self.from_prefix(
         store : ::ObjectStore,
         prefix : String = "",
@@ -1985,11 +1787,22 @@ module Arrow
         delete_mode : DeleteMode = DeleteMode::SelectionVector,
         preserve_order : Bool = false,
         case_insensitive : Bool = false,
+        hive : Bool = true,
+        partition_schema : Arrow::Schema? = nil,
+        decryption : Arrow::Parquet::Decryption? = nil,
       ) : ParquetDataset
-        paths = store.list(prefix).select { |p| p.downcase.ends_with?(".parquet") }.sort!
-        from_paths(
+        found = HivePartitions.discover(store, prefix, [".parquet"])
+        tasks = found.map do |file|
+          version = FileVersion.of(store, file.path)
+          values = file.values if hive && !file.values.empty?
+          ParquetFileTask.new(path: file.path, size: version.size, version: version.tag || "", partition_values: values, decryption: decryption)
+        end
+        if schema.nil? && hive && found.any? { |file| !file.values.empty? }
+          schema = HivePartitions.merge_schema(file_schema(store, tasks[0], meta_cache), found.map(&.values), partition_schema)
+        end
+        new(
           store: store,
-          paths: paths,
+          files: tasks,
           schema: schema,
           meta_cache: meta_cache,
           bloom_cache: bloom_cache,
@@ -2003,7 +1816,8 @@ module Arrow
       # Creates a `ParquetDataset` from explicit `ParquetFileTask` descriptors.
       #
       # When `schema` is omitted, infers the schema from the first file in `files`
-      # (raising `Arrow::Error` if `files` is empty).
+      # (raising `Arrow::Error` if `files` is empty). Columns among the partition values of
+      # a file are not read from it.
       def initialize(
         @store : ::ObjectStore,
         files : Array(ParquetFileTask),
@@ -2015,12 +1829,15 @@ module Arrow
         @preserve_order : Bool = false,
         @case_insensitive : Bool = false,
       )
-        @files = files.dup
+        @files = files.map { |task| prefer_partition_values(task) }
         @schema = schema || infer_schema!
       end
 
       # Builds a `ParquetScanPlan` applying optional column projection,
       # partition-value file pruning, predicate pushdown, and row `limit`.
+      #
+      # `columns` may also name parts of nested columns, such as `"address.city"` or
+      # `"tags.element"`, which then have only these parts. See `ColumnAdapter.project`.
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -2029,7 +1846,14 @@ module Arrow
         metrics : Arrow::Stats::ReadMetrics? = nil,
         bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : ParquetScanPlan
-        resolved_proj = resolve_projection(projection, columns)
+        read_schema = nil
+        if columns && columns.any? { |name| @schema.index_of?(name).nil? }
+          raise ArgumentError.new("Cannot specify both projection and columns") if projection
+          read_schema = ColumnAdapter.project(@schema, columns)
+          resolved_proj = read_schema.column_names.map { |name| @schema.index_of(name) }
+        else
+          resolved_proj = resolve_projection(projection, columns)
+        end
         norm_preds = Arrow::Predicate.normalize_for_schema(predicates, @schema)
         eff_metrics = metrics || @metrics
         eff_bloom = bloom_cache || @bloom_cache
@@ -2038,11 +1862,10 @@ module Arrow
         kept = @files
         pruned = 0
         unless norm_preds.empty?
-          empty_stats = Hash(String, Arrow::Stats::ColumnStats).new
           kept = Array(ParquetFileTask).new(@files.size)
           @files.each do |task|
             if (pv = task.partition_values) && !pv.empty? &&
-               Arrow::Stats::Pruner.can_prune_all?(norm_preds, task.row_count || 1_i64, empty_stats, pv, @schema)
+               HivePartitions.excluded?(pv, norm_preds, @schema, task.row_count || 1_i64)
               pruned += 1
             else
               kept << task
@@ -2066,17 +1889,40 @@ module Arrow
           preserve_order: @preserve_order,
           case_insensitive: @case_insensitive,
           label: "ParquetDatasetScan",
+          read_schema: read_schema,
+        )
+      end
+
+      # Files are skipped by their partition values, so the rows have to have these too.
+      private def prefer_partition_values(task : ParquetFileTask) : ParquetFileTask
+        values = task.partition_values
+        return task if values.nil? || values.empty?
+        names = task.column_mapping.try(&.dup) || {} of String => String
+        values.each_key { |name| names[name] = ParquetFileTask::NOT_IN_FILE }
+        ParquetFileTask.new(
+          task.path, task.size, task.row_count, values, task.deleted_positions, names, task.delete_file_paths,
+          task.version, task.mapping, task.decryption, task.delete_decryptions,
         )
       end
 
       private def infer_schema! : Arrow::Schema
         first = @files.first? || raise Arrow::Error.new("Cannot infer schema for empty ParquetDataset; pass explicit schema")
+        self.class.file_schema(@store, first, @meta_cache)
+      end
+
+      # :nodoc:
+      def self.file_schema(store : ::ObjectStore, file : ParquetFileTask, meta_cache : ParquetMetaCache) : Arrow::Schema
+        version = file.version.try(&.presence)
+        cache = meta_cache unless file.version == ""
+        if cached = cache.try { |entries| ParquetScanHelpers.cached_metadata(entries, file.path, file.size, version, file.decryption) }
+          return cached.schema
+        end
         ParquetScratchPool.with_scratch do |sc|
-          raw, loaded = FastParquetIO.try_read_whole_file(@store, first.path, first.size, sc, narrow_projection: false)
-          io : IO = loaded ? IO::Memory.new(raw, writable: false) : @store.open_read_io(first.path)
+          raw, loaded = FastParquetIO.try_read_whole_file(store, file.path, file.size, sc, narrow_projection: false)
+          io : IO = loaded ? IO::Memory.new(raw, writable: false) : store.open_read_io(file.path)
           begin
-            _, file_schema = ParquetScanHelpers.load_metadata_from_io(io, first.path, first.size, @meta_cache)
-            file_schema
+            _, schema = ParquetScanHelpers.load_metadata_from_io(io, file.path, file.size, cache, version, file.decryption)
+            schema
           ensure
             io.close unless loaded
           end

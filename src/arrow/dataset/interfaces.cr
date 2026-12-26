@@ -307,36 +307,98 @@ module Arrow
     # Arrow::Dataset::SchemaEvolution.can_widen?(Arrow::DataType.int64, Arrow::DataType.int32)     # => false
     # ```
     module SchemaEvolution
-      # Returns `true` if values of type `from` can be losslessly widened to `to`.
-      def self.can_widen?(from : Arrow::DataType, to : Arrow::DataType) : Bool
-        return true if from == to
+      # Which changes of a column's type are allowed.
+      enum Rules : UInt8
+        # All that `ColumnAdapter.convert` can do without loss.
+        Lossless
+        # Type changes of the Delta protocol ("Type Widening").
+        Delta
+        # Type promotion of Apache Iceberg, including that of format version 3.
+        Iceberg
+      end
 
+      # Returns `true` if values of type `from` can be losslessly widened to `to`, and
+      # `rules` allow that. Every type can stay as it is.
+      #
+      # ```
+      # int, decimal = Arrow::DataType.int32, Arrow::DataType.decimal128(12, 2)
+      # Arrow::Dataset::SchemaEvolution.can_widen?(int, decimal)           # => true
+      # Arrow::Dataset::SchemaEvolution.can_widen?(int, decimal, :delta)   # => true
+      # Arrow::Dataset::SchemaEvolution.can_widen?(int, decimal, :iceberg) # => false
+      # ```
+      def self.can_widen?(from : Arrow::DataType, to : Arrow::DataType, rules : Rules = Rules::Lossless) : Bool
+        return true if from == to
+        case rules
+        in .lossless? then lossless?(from, to)
+        in .delta?    then delta?(from, to)
+        in .iceberg?  then iceberg?(from, to)
+        end
+      end
+
+      private def self.lossless?(from : Arrow::DataType, to : Arrow::DataType) : Bool
         case from.kind
+        when .null?
+          !to.union?
         when .int8?
-          to.kind.int16? || to.kind.int32? || to.kind.int64?
+          to.kind.int16? || to.kind.int32? || to.kind.int64? || to.kind.float64? || holds?(to, 3)
         when .int16?
-          to.kind.int32? || to.kind.int64?
+          to.kind.int32? || to.kind.int64? || to.kind.float64? || holds?(to, 5)
         when .int32?
-          to.kind.int64?
+          to.kind.int64? || to.kind.float64? || holds?(to, 10)
+        when .int64?
+          holds?(to, 19)
         when .uint8?
-          to.kind.uint16? || to.kind.uint32? || to.kind.uint64?
+          to.kind.uint16? || to.kind.uint32? || to.kind.uint64? || holds?(to, 3)
         when .uint16?
-          to.kind.uint32? || to.kind.uint64?
+          to.kind.uint32? || to.kind.uint64? || holds?(to, 5)
         when .uint32?
-          to.kind.uint64?
+          to.kind.uint64? || holds?(to, 10)
+        when .uint64?
+          holds?(to, 20)
+        when .float16?
+          to.kind.float32? || to.kind.float64?
         when .float32?
           to.kind.float64?
-        when .decimal128?
-          return false unless to.kind.decimal128?
-          return false unless from.scale == to.scale
-          fp = from.precision
-          tp = to.precision
-          !fp.nil? && !tp.nil? && tp >= fp
+        when .decimal32?, .decimal64?, .decimal128?, .decimal256?
+          holds?(to, whole_digits(from), from.decimal_scale.to_i32)
         when .date32?
           to.kind.timestamp?
         else
           false
         end
+      end
+
+      private def self.delta?(from : Arrow::DataType, to : Arrow::DataType) : Bool
+        case from.kind
+        when .int8?, .int16?, .int32?
+          return false if to.integer? && !lossless?(from, to)
+          to.kind.int16? || to.kind.int32? || to.kind.int64? || to.kind.float64? || holds?(to, 10)
+        when .int64?   then holds?(to, 20)
+        when .float32? then to.kind.float64?
+        when .date32?  then to.kind.timestamp? && to.timezone.nil?
+        else                from.decimal? && lossless?(from, to)
+        end
+      end
+
+      private def self.iceberg?(from : Arrow::DataType, to : Arrow::DataType) : Bool
+        case from.kind
+        when .null?    then lossless?(from, to)
+        when .int32?   then to.kind.int64?
+        when .float32? then to.kind.float64?
+        when .date32?
+          to.kind.timestamp? && to.timezone.nil?
+        else
+          from.decimal? && to.decimal? && from.decimal_scale == to.decimal_scale && lossless?(from, to)
+        end
+      end
+
+      # Whether decimals of type `to` have room for that many digits.
+      private def self.holds?(to : Arrow::DataType, whole : Int32, scale : Int32 = 0) : Bool
+        to.decimal? && to.decimal_scale >= scale && whole_digits(to) >= whole
+      end
+
+      private def self.whole_digits(type : Arrow::DataType) : Int32
+        type.decimal_precision.to_i32 - type.decimal_scale.to_i32
       end
     end
   end

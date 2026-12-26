@@ -27,6 +27,12 @@ module Arrow
     module NotFoundError
     end
 
+    # Raised when a file that belongs to a table, such as one that lists deleted rows, does
+    # not exist. Its `cause` is the error of the store.
+    class MissingFileError < Arrow::Error
+      include NotFoundError
+    end
+
     # Marker module mixed into duplicate-table / duplicate-namespace / duplicate-commit
     # exceptions across lakehouse table formats.
     #
@@ -64,8 +70,9 @@ module Arrow
         loop do
           begin
             return yield attempt
-          rescue ex : ConflictError
-            raise ex if attempt >= retries
+          rescue ex : Exception
+            # Named as an exception, since a program need not have a class with the module.
+            raise ex unless ex.is_a?(ConflictError) && attempt < retries
             if base_delay > Time::Span.zero
               backoff = base_delay * (attempt + 1)
               jitter_ns = (base_delay.total_nanoseconds * Random.rand(0.0..0.25)).to_i64

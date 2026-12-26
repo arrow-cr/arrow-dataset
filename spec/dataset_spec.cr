@@ -201,7 +201,7 @@ describe Arrow::Dataset do
       end
     end
 
-    it "loads single-file DuckLake positional delete files (`pos` / `row_id`) and skips missing files" do
+    it "loads single-file DuckLake positional delete files (`pos` / `row_id`) and raises for missing files" do
       DatasetSpecHelper.with_pool do |pool|
         store = ::ObjectStore::MemoryObjectStore.new
         s1 = Arrow::Schema.new([Arrow::Field.new("pos", Arrow::DataType.int64, nullable: false)])
@@ -213,10 +213,14 @@ describe Arrow::Dataset do
           sz2 = DatasetSpecHelper.put_parquet(store, "del2.parquet", s2, [b2], pool)
           positions = Arrow::Dataset::PositionalDeletes.load_single_file_positions(
             store,
-            [{"del1.parquet", sz1}, {"missing.parquet", 0_i64}, {"del2.parquet", sz2}],
+            [{"del1.parquet", sz1}, {"del2.parquet", sz2}],
             pool: pool,
           )
           positions.should eq([0_i64, 2_i64, 5_i64, 8_i64])
+
+          expect_raises(Arrow::Dataset::MissingFileError, "missing.parquet") do
+            Arrow::Dataset::PositionalDeletes.load_single_file_positions(store, ["del1.parquet", "missing.parquet"], pool: pool)
+          end
         ensure
           b1.release
           b2.release
@@ -516,11 +520,12 @@ describe Arrow::Dataset do
               stream.close
               token.cancelled?.should be_false
 
-              # Pre-cancelled token returns no batches
+              # A cancelled scan can be told from one that has no more data
               cancelled_tok = Arrow::CancellationToken.new
               cancelled_tok.cancel
-              empty_batches = plan.read_batches(pool: pool, cancellation: cancelled_tok, parallel: use_parallel)
-              empty_batches.should be_empty
+              expect_raises(Arrow::CancelledError) do
+                plan.read_batches(pool: pool, cancellation: cancelled_tok, parallel: use_parallel)
+              end
             end
           end
         ensure
@@ -923,6 +928,42 @@ describe Arrow::Dataset do
           b.release
         end
       end
+    end
+  end
+end
+
+describe "Decimal columns" do
+  it "scans and prunes decimals, and rejects files whose scale differs from the table" do
+    DatasetSpecHelper.with_pool do |pool|
+      money = ->(precision : Int32, scale : Int32) do
+        Arrow::Schema.new([Arrow::Field.new("price", Arrow::DataType.decimal128(precision, scale), nullable: true)])
+      end
+      store = ::ObjectStore::MemoryObjectStore.new
+      column = Arrow::Decimal128Array.from_nullable([1050_i128, nil, -25_i128], 15, 2, pool: pool)
+      batch = Arrow::RecordBatch.new(money.call(15, 2), [column] of Arrow::ColumnArray)
+      size = DatasetSpecHelper.put_parquet(store, "d.parquet", batch.schema, [batch], pool)
+      batch.release
+      files = [Arrow::Dataset::ParquetFileTask.new(path: "d.parquet", size: size, row_count: 3_i64)]
+      scan = ->(schema : Arrow::Schema, predicates : Array(Arrow::Predicate)) do
+        values = [] of Int128?
+        plan = Arrow::Dataset::ParquetScanPlan.new(store: store, full_schema: schema, files: files, predicates: predicates)
+        stream = plan.open_stream(pool: pool, parallel: false)
+        begin
+          while b = stream.next_batch
+            values.concat(b[0].as(Arrow::Decimal128Array).to_a)
+            b.release
+          end
+        ensure
+          stream.close
+        end
+        values
+      end
+
+      none = [] of Arrow::Predicate
+      scan.call(money.call(15, 2), none).should eq([1050_i128, nil, -25_i128])
+      scan.call(money.call(18, 2), none).should eq([1050_i128, nil, -25_i128])
+      scan.call(money.call(15, 2), [Arrow::Predicate.gt("price", 2000_i128)]).should be_empty
+      expect_raises(Arrow::SchemaError, /decimal scales must match/) { scan.call(money.call(15, 3), none) }
     end
   end
 end

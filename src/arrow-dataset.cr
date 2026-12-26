@@ -1,4 +1,5 @@
 require "sync"
+require "sync/condition_variable"
 require "wait_group"
 require "arrow-array"
 require "arrow-select"
@@ -13,7 +14,12 @@ require "./arrow/dataset/interfaces"
 require "./arrow/dataset/fast_json"
 require "./arrow/dataset/parquet_io"
 require "./arrow/dataset/positional_deletes"
+require "./arrow/dataset/schema_mapping"
+require "./arrow/dataset/literals"
+require "./arrow/dataset/column_adapter"
+require "./arrow/dataset/hive_partitions"
 require "./arrow/dataset/parquet_scan"
+require "./arrow/dataset/parallel_scan"
 
 # Top-level namespace for Apache Arrow Crystal shards, including
 # `Arrow::Dataset` for multi-file dataset scanning and lakehouse abstractions.
@@ -43,6 +49,6 @@ module Arrow
   # ```
   module Dataset
     # Semantic version string of the `arrow-dataset` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
   end
 end

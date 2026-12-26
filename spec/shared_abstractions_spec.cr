@@ -355,12 +355,15 @@ describe "Arrow::Dataset shared lakehouse abstractions" do
       # Float widening
       se.can_widen?(Arrow::DataType.float32, Arrow::DataType.float64).should be_true
       se.can_widen?(Arrow::DataType.float64, Arrow::DataType.float32).should be_false
-      se.can_widen?(Arrow::DataType.int32, Arrow::DataType.float64).should be_false
+      se.can_widen?(Arrow::DataType.int32, Arrow::DataType.float64).should be_true
+      se.can_widen?(Arrow::DataType.int64, Arrow::DataType.float64).should be_false
 
       # Decimal128 precision widening at same scale
       se.can_widen?(Arrow::DataType.decimal128(10, 2), Arrow::DataType.decimal128(18, 2)).should be_true
       se.can_widen?(Arrow::DataType.decimal128(18, 2), Arrow::DataType.decimal128(10, 2)).should be_false
-      se.can_widen?(Arrow::DataType.decimal128(10, 2), Arrow::DataType.decimal128(18, 3)).should be_false
+      se.can_widen?(Arrow::DataType.decimal128(10, 2), Arrow::DataType.decimal128(18, 3)).should be_true
+      se.can_widen?(Arrow::DataType.decimal128(10, 2), Arrow::DataType.decimal128(10, 3)).should be_false
+      se.can_widen?(Arrow::DataType.decimal128(10, 2), Arrow::DataType.decimal128(18, 1)).should be_false
 
       # Date32 -> Timestamp
       se.can_widen?(Arrow::DataType.date32, Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond)).should be_true
@@ -445,14 +448,20 @@ describe "Arrow::Dataset shared lakehouse abstractions" do
       sp.resolve("", "data/a.parquet").should eq("data/a.parquet")
       sp.resolve("/", "/data/a.parquet").should eq("data/a.parquet")
       sp.resolve("tbl/", "/data/a.parquet").should eq("tbl/data/a.parquet")
-      sp.resolve("tbl", "tbl/data/a.parquet").should eq("tbl/data/a.parquet")
-      sp.resolve("/tbl/", "/tbl/data/a.parquet").should eq("tbl/data/a.parquet")
-      sp.resolve("tbl", "tbl").should eq("tbl")
+      # Not the same as "data/a.parquet", as a directory may have one of its own name in it.
+      sp.resolve("tbl", "tbl/data/a.parquet").should eq("tbl/tbl/data/a.parquet")
+      sp.resolve("/tbl/", "/tbl/data/a.parquet").should eq("/tbl/data/a.parquet")
+      sp.resolve("/tbl/", "data/a.parquet").should eq("/tbl/data/a.parquet")
+      sp.resolve("tbl", "tbl").should eq("tbl/tbl")
+      sp.resolve("/tbl", "/tbl2/a.parquet").should eq("/tbl/tbl2/a.parquet")
       sp.resolve("tbl", "").should eq("tbl")
       sp.resolve("tbl", "tbl2/a.parquet").should eq("tbl/tbl2/a.parquet")
 
       sp.join("warehouse/", "/db/", "", "tbl", "/data/f.parquet").should eq("warehouse/db/tbl/data/f.parquet")
       sp.join("", "/").should eq("")
+      sp.join("/", "tbl").should eq("tbl")
+      sp.join("//data/lake/", "/db/", "f.parquet").should eq("/data/lake/db/f.parquet")
+      sp.join("", "/db").should eq("db")
 
       sp.hive_partition_prefix({} of String => String).should eq("")
       sp.hive_partition_prefix({"region" => "us", "year" => "2026"}).should eq("region=us/year=2026/")

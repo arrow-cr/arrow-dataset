@@ -1,3 +1,5 @@
+require "uri"
+
 module Arrow
   module Dataset
     # Cached immutable Parquet footer metadata and derived `Arrow::Schema` for a data file.
@@ -19,10 +21,31 @@ module Arrow
       end
     end
 
-    # Thread-safe cache of immutable Parquet `FileMetaData` keyed by `{path, size}`.
+    # What a file looked like when it was listed or read, to notice when it is replaced.
     #
     # ```
-    # cache = Arrow::Dataset::ParquetMetaCache.new
+    # version = Arrow::Dataset::FileVersion.of(store, "data/part-0.parquet")
+    # version.size # => 4096
+    # version.tag  # => "\"1-4096\""
+    # ```
+    record FileVersion, size : Int64, tag : String? do
+      # Asks `store` for the current version of `path`. Its `tag` is `nil` if the
+      # store knows neither an ETag nor a modification time.
+      def self.of(store : ::ObjectStore, path : String) : FileVersion
+        meta = store.head(path)
+        new(meta.size, meta.e_tag || meta.last_modified.try(&.to_unix_ns.to_s))
+      end
+    end
+
+    # Thread-safe cache of Parquet footers, which forgets those not used for the
+    # longest time when it gets too large.
+    #
+    # Entries belong to a path and file size. That identifies a file of a lakehouse
+    # table, as those never change. For files that may be replaced, give the
+    # `FileVersion#tag` too, so that a new file of the same size is noticed.
+    #
+    # ```
+    # cache = Arrow::Dataset::ParquetMetaCache.new(max_bytes: 64_i64 * 1024 * 1024)
     # entry = cache.fetch("data/part-0.parquet", file_size) do
     #   meta = Arrow::Parquet::Reader.read_metadata(io)
     #   Arrow::Dataset::CachedParquetMeta.new(meta, meta.to_arrow_schema)
@@ -30,37 +53,93 @@ module Arrow
     # puts entry.metadata.num_rows
     # ```
     class ParquetMetaCache
-      @lock = Sync::RWLock.new
-      @entries = Hash({String, Int64}, CachedParquetMeta).new
+      private record Entry, size : Int64, tag : String?, meta : CachedParquetMeta, bytes : Int64
 
-      # Looks up a cached entry by `{path, size}`, returning `nil` on a cache miss.
-      def get(path : String, size : Int64) : CachedParquetMeta?
-        @lock.read { @entries[{path, size}]? }
+      # Default of `#max_bytes`.
+      DEFAULT_MAX_BYTES = 256_i64 * 1024 * 1024
+
+      # Approximate memory that entries may take up.
+      getter max_bytes : Int64
+
+      @lock = Sync::Mutex.new
+      # From the least to the most recently used.
+      @entries = {} of String => Entry
+      @bytes = 0_i64
+
+      # Creates an empty cache.
+      def initialize(@max_bytes : Int64 = DEFAULT_MAX_BYTES)
       end
 
-      # Stores `entry` under `{path, size}` and returns `entry`.
-      def put(path : String, size : Int64, entry : CachedParquetMeta) : CachedParquetMeta
-        @lock.write { @entries[{path, size}] = entry }
-      end
-
-      # Returns the cached entry for `{path, size}`, or yields to build, cache,
-      # and return a new `CachedParquetMeta` on a miss.
-      def fetch(path : String, size : Int64, & : -> CachedParquetMeta) : CachedParquetMeta
-        if cached = get(path, size)
-          return cached
+      # Returns the entry for the file at `path`, or `nil` if there is none or it is
+      # about a file of another `size` or `tag`.
+      def get(path : String, size : Int64, tag : String? = nil) : CachedParquetMeta?
+        @lock.synchronize do
+          entry = @entries[path]?
+          return nil if entry.nil? || entry.size != size || entry.tag != tag
+          unless @entries.last_key? == path
+            @entries.delete(path)
+            @entries[path] = entry
+          end
+          entry.meta
         end
-        entry = yield
-        put(path, size, entry)
       end
 
-      # Removes all cached entries from this cache.
+      # Stores and returns `entry`, replacing one for another version of the file.
+      def put(path : String, size : Int64, entry : CachedParquetMeta, tag : String? = nil) : CachedParquetMeta
+        bytes = path.bytesize + footprint(entry)
+        @lock.synchronize do
+          remove(path)
+          if bytes <= @max_bytes
+            @entries[path] = Entry.new(size, tag, entry, bytes)
+            @bytes += bytes
+            while @bytes > @max_bytes
+              remove(@entries.first_key)
+            end
+          end
+        end
+        entry
+      end
+
+      # Returns the entry for the file, or yields to build and store it.
+      def fetch(path : String, size : Int64, tag : String? = nil, & : -> CachedParquetMeta) : CachedParquetMeta
+        get(path, size, tag) || put(path, size, yield, tag)
+      end
+
+      # Removes all entries.
       def clear : Nil
-        @lock.write { @entries.clear }
+        @lock.synchronize do
+          @entries.clear
+          @bytes = 0_i64
+        end
       end
 
-      # Returns the number of cached file entries currently stored.
+      # Returns the number of entries.
       def size : Int32
-        @lock.read { @entries.size }
+        @lock.synchronize { @entries.size }
+      end
+
+      # Returns approximately how much memory the entries take up.
+      def bytes : Int64
+        @lock.synchronize { @bytes }
+      end
+
+      private def remove(path : String) : Nil
+        @entries.delete(path).try { |entry| @bytes -= entry.bytes }
+      end
+
+      private def footprint(entry : CachedParquetMeta) : Int64
+        meta = entry.metadata
+        bytes = 1024_i64 + meta.schema_elements.size * 256_i64
+        meta.key_value_metadata.try(&.each { |key, value| bytes += key.bytesize + (value.try(&.bytesize) || 0) })
+        meta.row_groups.each do |group|
+          group.columns.each do |column|
+            bytes += 512
+            if stats = column.statistics
+              bytes += (stats.min_value.try(&.size) || 0) + (stats.max_value.try(&.size) || 0)
+            end
+          end
+        end
+        bytes
       end
     end
 
@@ -106,17 +185,10 @@ module Arrow
         @read_buf[0, size]
       end
 
-      # Resets `#read_buf` and internal compression/decompression buffers to
-      # `Bytes.empty` if any exceed `MAX_RETAINED_BYTES`.
+      # Resets `#read_buf` to `Bytes.empty` if it exceeds `MAX_RETAINED_BYTES`.
       def trim_oversized : Nil
         if @read_buf.size > MAX_RETAINED_BYTES
           @read_buf = Bytes.empty
-        end
-        if @reader.comp_buf.size > MAX_RETAINED_BYTES
-          @reader.comp_buf = Bytes.empty
-        end
-        if @reader.decomp_buf.size > MAX_RETAINED_BYTES
-          @reader.decomp_buf = Bytes.empty
         end
       end
 
@@ -200,7 +272,7 @@ module Arrow
 
       # Attempts to read `full_path` completely into memory (zero-copy for
       # `MemoryObjectStore`, or single-`open`/`read` into `scratch` for local
-      # files up to `MAX_WHOLE_FILE_BYTES` when `narrow_projection` is `false`).
+      # files up to `max_bytes` when `narrow_projection` is `false`).
       #
       # Returns `{bytes, true}` when loaded directly into memory, or
       # `{Bytes.empty, false}` when the caller should fall back to streaming
@@ -211,17 +283,18 @@ module Arrow
         expected_size : Int64,
         scratch : ScanScratch,
         narrow_projection : Bool,
+        max_bytes : Int64 = MAX_WHOLE_FILE_BYTES,
       ) : {Bytes, Bool}
         if store.is_a?(::ObjectStore::MemoryObjectStore)
           return {store.get(full_path), true}
         end
 
         return {Bytes.empty, false} if narrow_projection
-        return {Bytes.empty, false} if expected_size > MAX_WHOLE_FILE_BYTES
+        return {Bytes.empty, false} if expected_size > max_bytes
 
         {% if flag?(:unix) %}
           if store.is_a?(::ObjectStore::LocalObjectStore) && !store.io_pool_active?
-            return read_local_fd_into(store, full_path, MAX_WHOLE_FILE_BYTES) do |sz|
+            return read_local_fd_into(store, full_path, max_bytes) do |sz|
               scratch.ensure_read_buf(sz)
             end
           end
@@ -370,24 +443,35 @@ module Arrow
       # Hive sentinel value substituted when formatting `nil` partition values.
       HIVE_DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 
-      # Resolves `rel` against `base`, stripping extraneous leading/trailing `/`
-      # without duplicating `base` if `rel` is already prefixed by `base`.
+      # Returns where `rel`, a path relative to the directory `base`, lies in the store. An
+      # absolute `rel` inside of an absolute `base` is taken as it is. Any other one always
+      # lies below `base`, even if it starts with the name of that: `sales/sales/a.parquet`
+      # is what `sales/a.parquet` means in the directory `sales`. The result is an absolute
+      # path if `base` is. Just `"/"` stands for the root of the store.
+      #
+      # ```
+      # Arrow::Dataset::StorePaths.resolve("sales", "a.parquet")       # => "sales/a.parquet"
+      # Arrow::Dataset::StorePaths.resolve("sales", "sales/a.parquet") # => "sales/sales/a.parquet"
+      # Arrow::Dataset::StorePaths.resolve("/data", "/data/a.parquet") # => "/data/a.parquet"
+      # ```
       def resolve(base : String, rel : String) : String
-        clean_base = base.strip('/')
-        clean_rel = rel.lstrip('/')
-        return clean_rel if clean_base.empty?
-        return clean_base if clean_rel.empty? || clean_rel == clean_base
-        prefix = "#{clean_base}/"
-        clean_rel.starts_with?(prefix) ? clean_rel : "#{prefix}#{clean_rel}"
+        root = root_of(base)
+        inside = root.starts_with?('/') && (rel == root || rel.starts_with?("#{root}/"))
+        inside ? join(rel) : join(base, rel)
       end
 
       # Joins path segments cleanly with `'/'`, omitting empty segments and
-      # stripping leading/trailing `'/'` from each segment.
+      # stripping leading/trailing `'/'` from each segment. The result is an absolute
+      # path if the first segment is one.
+      #
+      # ```
+      # Arrow::Dataset::StorePaths.join("/data/lake/", "events", "a.parquet") # => "/data/lake/events/a.parquet"
+      # ```
       def join(*parts : String) : String
         String.build do |io|
           first = true
-          parts.each do |part|
-            cleaned = part.strip('/')
+          parts.each_with_index do |part, i|
+            cleaned = i == 0 ? root_of(part) : part.strip('/')
             next if cleaned.empty?
             io << '/' unless first
             io << cleaned
@@ -396,18 +480,68 @@ module Arrow
         end
       end
 
+      # Strips all but one leading `/`.
+      private def root_of(path : String) : String
+        inner = path.strip('/')
+        path.starts_with?('/') && !inner.empty? ? "/#{inner}" : inner
+      end
+
       # Formats a Hive-style partition directory prefix `"k1=v1/k2=v2/"` (or
       # `""` when empty), substituting `"__HIVE_DEFAULT_PARTITION__"` for `nil`
-      # partition values.
+      # partition values. Characters that are special in paths are percent-encoded
+      # like Hive and Spark do, which pyarrow and DuckDB also understand.
+      #
+      # ```
+      # Arrow::Dataset::StorePaths.hive_partition_prefix({"at" => "12:30"}) # => "at=12%3A30/"
+      # ```
       def hive_partition_prefix(
         partition_values : Hash(String, String?) | Hash(String, String),
       ) : String
         return "" if partition_values.empty?
         String.build do |io|
           partition_values.each do |k, v|
-            io << k << '=' << (v.nil? ? HIVE_DEFAULT_PARTITION : v) << '/'
+            escape_hive(k, io)
+            io << '='
+            v.nil? ? io << HIVE_DEFAULT_PARTITION : escape_hive(v, io)
+            io << '/'
           end
         end
+      end
+
+      # Returns the values in the Hive-style directory names of `path`, in order.
+      # This undoes `#hive_partition_prefix`.
+      #
+      # ```
+      # Arrow::Dataset::StorePaths.hive_partitions("at=12%3A30/region=__HIVE_DEFAULT_PARTITION__/part-0.parquet")
+      # # => {"at" => "12:30", "region" => nil}
+      # ```
+      def hive_partitions(path : String) : Hash(String, String?)
+        values = {} of String => String?
+        directories = path.split('/')
+        directories.pop
+        directories.each do |directory|
+          key, separator, value = directory.partition('=')
+          next if separator.empty? || key.empty?
+          values[unescape(key)] = value == HIVE_DEFAULT_PARTITION ? nil : unescape(value)
+        end
+        values
+      end
+
+      private def escape_hive(text : String, io : IO) : Nil
+        text.each_byte do |byte|
+          if byte < 0x20 || byte == 0x7F || %("#%'*/:=?\\{[]^).to_slice.includes?(byte)
+            io << '%'
+            io << '0' if byte < 0x10
+            byte.to_s(io, 16, upcase: true)
+          else
+            io.write_byte(byte)
+          end
+        end
+      end
+
+      private def unescape(text : String) : String
+        decoded = text.includes?('%') ? URI.decode(text) : text
+        decoded.valid_encoding? ? decoded : text
       end
     end
 
